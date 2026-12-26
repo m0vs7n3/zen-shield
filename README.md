@@ -93,16 +93,14 @@ Reproduce anytime with `python3 scripts/benchmark-zen.py` (uses isolated temp pr
 
 | Scenario | Build | Total (PSS+Swap) | USS | RSS | Procs | CPU % | Delta vs Stock |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `idle` (1 blank tab, `t=20s`) | Stock Zen `1.28b` | 652.3 MiB | 542.6 MiB | 1,325.6 MiB | 13 | 43.4%* | baseline |
-| `idle` | **Our Build** | **601.7 MiB** | **497.8 MiB** | **1,079.6 MiB** | **11** | **61.2%*** | **−50.6 MiB (−7.8%)** |
+| `idle` (1 blank tab, `60s` settle + `20s` CPU) | Stock Zen `1.28b` | 758.1 MiB | 634.2 MiB | 1,348.3 MiB | 10 | 0.7% | baseline |
+| `idle` | **Our Build** | **690.1 MiB** | **565.5 MiB** | **1,075.0 MiB** | **8** | **1.1%** | **−68.0 MiB (−9.0%)** |
 | `churn` (10 × 60 MiB transient + 20 MiB retained) | Stock Zen `1.28b` | 1,093.5 MiB | 971.5 MiB | 2,121.3 MiB | 14 | 9.2% | baseline |
 | `churn` (**`0` tabs discarded**) | **Our Build** | **898.4 MiB** | **787.8 MiB** | **1,465.8 MiB** | **9** | **4.2%** | **−195.1 MiB (−17.8%)** |
 | `mixed` (2 × 220 MiB heavy + 8 × 15 MiB light) | Stock Zen `1.28b` | 1,408.1 MiB | 1,286.5 MiB | 2,431.8 MiB | 14 | 9.1% | baseline |
 | `mixed` (`1` surgical discard + minimize) | **Our Build** | **1,220.1 MiB** | **1,109.7 MiB** | **1,786.7 MiB** | **9** | **6.7%** | **−188.0 MiB (−13.4%)** |
 | `privacy` (dirty URL, redirect, LAN/WS scan, 4-site tracker) | Stock Zen `1.28b` | 735.6 MiB | 610.9 MiB | 2,020.5 MiB | 20 | 0.0% | baseline |
 | `privacy` | **Our Build** | **653.9 MiB** | **532.5 MiB** | **1,647.1 MiB** | **17** | **0.3%** | **−81.6 MiB (−11.1%)** |
-
-*\*`idle` was sampled at `t=20s` while first-run startup tasks were still settling.*
 
 **Privacy Enforcement (`privacy` scenario):**
 

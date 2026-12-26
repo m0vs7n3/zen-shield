@@ -3,7 +3,7 @@
 (zen-slim balanced preset + zen-slim v0.2 + zen-shield v0.1 + native privacy prefs).
 
 Scenarios (all run sequentially, never touching port 8080):
-  1. idle    — 1 blank tab (20 s settle)
+  1. idle    — 1 blank tab (60 s settle, 20 s CPU window)
   2. churn   — 10 tabs x (60 MiB transient JS/DOM garbage + 20 MiB retained), 35 s settle
   3. mixed   — 2 x 220 MiB heavy tabs + 8 x 15 MiB light tabs, 35 s settle
   4. privacy — local proxy lab (URL cleaner, redirect unwrap, LAN/WS port-scan guard,
@@ -274,9 +274,11 @@ def prepare_profile(mode: str, urls: list, extra_prefs: str = ""):
 def run_mem_scenario(scenario: str, mode: str, base_port: int):
     servers, urls, hits = [], [], []
     lock = threading.Lock()
+    cpu_window = 4.0
     if scenario == "idle":
         urls = ["about:blank"]
-        settle = 20
+        settle = 60
+        cpu_window = 20.0
     elif scenario == "churn":
         specs = [(f"Churn-{i+1}", 20, 60) for i in range(10)]
         for i, (lbl, ret, ch) in enumerate(specs):
@@ -300,7 +302,7 @@ def run_mem_scenario(scenario: str, mode: str, base_port: int):
     prof = prepare_profile(mode, urls, extra)
     slim_log = os.path.join(prof, "slim.log") if mode == "opt" else ""
     try:
-        res = measure_instance(prof, settle_s=settle, cpu_window_s=4.0, slim_log=slim_log)
+        res = measure_instance(prof, settle_s=settle, cpu_window_s=cpu_window, slim_log=slim_log)
         with lock:
             res["loaded_tabs"] = len(set(hits))
         if slim_log and os.path.exists(slim_log):
