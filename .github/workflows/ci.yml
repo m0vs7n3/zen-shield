@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Rust, WASM & Extension Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build zen-slim release binary
+        run: cargo build --release --bin zen-slim
+
+      - name: Build and package extensions
+        run: |
+          ./scripts/package-shield.sh
+          ./scripts/package-ext.sh
+
+      - name: Syntax-check JS, shell, and Python scripts
+        run: |
+          node --check extensions/zen-shield-ext/*.js extensions/zen-slim-ext/*.js
+          bash -n scripts/package-shield.sh scripts/package-ext.sh
+          python3 -m py_compile scripts/benchmark-zen.py
+
+      - name: Upload packaged XPI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zen-shield-and-zen-slim-xpis
+          path: |
+            extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
+            extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi

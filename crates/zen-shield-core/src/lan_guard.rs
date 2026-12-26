@@ -1,0 +1,318 @@
+//! LAN, port-scan, DNS-rebinding, and CNAME-cloaking guard (upgraded Port Authority).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+
+use crate::etld::{etld_plus_one, extract_host, is_third_party};
+
+/// Known hidden telemetry / fingerprinting CNAME targets blocked cross-site.
+const BLOCKED_CNAME_SUFFIXES: &[&str] = &[
+    "online-metrix.net", // LexisNexis ThreatMetrix
+    "omtrdc.net",        // Adobe Analytics
+    "2o7.net",           // Adobe Omniture legacy
+    "adobedc.net",       // Adobe Experience Edge
+    "eulerian.net",      // Eulerian analytics CNAME cloaking
+    "at-o.net",          // AT Internet / Piano cloaking
+    "pardot.com",        // Salesforce Pardot
+    "dnsdelegation.io",  // Criteo / adtech CNAME cloaking
+    "wt-eu02.net",       // Webtrekk / Mapp cloaking
+    "keywee.co",
+    "affex.org",
+    "bkrtx.com",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanBlockReason {
+    PrivateLiteral,
+    DnsRebinding,
+    CloakedTrackerCname,
+}
+
+/// Return true if an IPv4 address is loopback, unspecified, private (RFC1918),
+/// link-local, or CGNAT (`100.64.0.0/10`).
+pub fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+}
+
+/// Return true if an IPv6 address is loopback (`::1`), unspecified (`::`),
+/// unique local (`fc00::/7`), link-local (`fe80::/10`), or an IPv4-mapped
+/// private/loopback IPv4 address (`::ffff:127.0.0.1`, etc.).
+pub fn is_private_or_loopback_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let seg = ip.segments();
+    // Unique local fc00::/7
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // Link-local fe80::/10
+    if (seg[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // IPv4-mapped ::ffff:a.b.c.d
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_or_loopback_v4(v4);
+    }
+    // IPv4-compatible ::a.b.c.d (non-zero, non-loopback)
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] && (seg[6] != 0 || seg[7] != 0) {
+        return is_private_or_loopback_v4(Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        ));
+    }
+    false
+}
+
+/// Return true if `ip` belongs to a loopback, private, or link-local range.
+pub fn is_private_or_loopback_ip(ip: &str) -> bool {
+    let trimmed = ip.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+        return match parsed {
+            IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+            IpAddr::V6(v6) => is_private_or_loopback_v6(v6),
+        };
+    }
+    parse_obfuscated_ipv4(trimmed).is_some_and(is_private_or_loopback_v4)
+}
+
+/// Detect obfuscated integer / hex / octal IPv4 literals (e.g., `2130706433`, `0x7f000001`, `0177.0.0.1`).
+fn parse_obfuscated_ipv4(host: &str) -> Option<Ipv4Addr> {
+    if host.is_empty() {
+        return None;
+    }
+    // Single 32-bit integer (decimal or hex)
+    if !host.contains('.') {
+        let val = if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if host.chars().all(|c| c.is_ascii_digit()) {
+            host.parse::<u32>().ok()?
+        } else {
+            return None;
+        };
+        return Some(Ipv4Addr::from(val));
+    }
+
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (i, part) in parts.iter().enumerate() {
+        let n = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1
+            && part.starts_with('0')
+            && part.chars().all(|c| ('0'..='7').contains(&c))
+        {
+            u32::from_str_radix(part, 8).ok()?
+        } else if part.chars().all(|c| c.is_ascii_digit()) {
+            part.parse::<u32>().ok()?
+        } else {
+            return None;
+        };
+        if n > 255 {
+            return None;
+        }
+        octets[i] = n as u8;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+/// Return true if `host` is a literal private/loopback IP, obfuscated IP, or `localhost`.
+pub fn is_private_or_loopback_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean == "localhost" || clean.ends_with(".localhost") || clean == "localhost.localdomain" {
+        return true;
+    }
+    is_private_or_loopback_ip(&clean)
+}
+
+/// Return true if `cname` resolves to a known hidden telemetry/fingerprinting tracker.
+pub fn is_blocked_cname_target(first_party_host: &str, cname: &str) -> bool {
+    let clean = cname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    let matched = BLOCKED_CNAME_SUFFIXES
+        .iter()
+        .any(|suf| clean == *suf || clean.ends_with(&format!(".{suf}")));
+    if !matched {
+        return false;
+    }
+    // Never self-block if the user is actually visiting the vendor's own site
+    etld_plus_one(first_party_host) != etld_plus_one(&clean)
+}
+
+/// Synchronous check for literal private/loopback targets from a third-party/public origin.
+///
+/// Same-origin requests and requests originating from a private/localhost page are allowed
+/// so local web development continues working seamlessly.
+pub fn check_literal_request(origin_url: &str, target_url: &str) -> Option<LanBlockReason> {
+    let target_host = extract_host(target_url)?;
+    if !is_private_or_loopback_host(&target_host) {
+        return None;
+    }
+    let origin_host = extract_host(origin_url)?;
+    if origin_host == target_host || is_private_or_loopback_host(&origin_host) {
+        return None;
+    }
+    Some(LanBlockReason::PrivateLiteral)
+}
+
+/// Check resolved DNS IPs and canonical name for DNS rebinding or CNAME-cloaked trackers.
+pub fn check_dns_result(
+    origin_url: &str,
+    target_url: &str,
+    resolved_ips: &[String],
+    cname: Option<&str>,
+) -> Option<LanBlockReason> {
+    let origin_host = extract_host(origin_url)?;
+    let target_host = extract_host(target_url)?;
+
+    // DNS-rebinding guard: public page resolving a public domain to a private/loopback IP
+    if !is_private_or_loopback_host(&origin_host)
+        && !is_private_or_loopback_host(&target_host)
+        && resolved_ips.iter().any(|ip| is_private_or_loopback_ip(ip))
+    {
+        return Some(LanBlockReason::DnsRebinding);
+    }
+
+    // Known cloaked tracker CNAME check (only on 3rd-party or cloaked subdomains)
+    if let Some(c) = cname {
+        if is_blocked_cname_target(&origin_host, c)
+            && (is_third_party(&origin_host, &target_host) || is_third_party(&target_host, c))
+        {
+            return Some(LanBlockReason::CloakedTrackerCname);
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ipv4_ipv6_mapped_and_obfuscated_private_hosts() {
+        for h in [
+            "127.0.0.1",
+            "127.42.9.8",
+            "0.0.0.0",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "localhost",
+            "api.localhost",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.10",
+            "::ffff:10.0.0.2",
+            "0x7f000001",
+            "2130706433",
+            "0177.0.0.1",
+        ] {
+            assert!(is_private_or_loopback_host(h), "expected private: {h}");
+        }
+
+        for pub_h in [
+            "example.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !is_private_or_loopback_host(pub_h),
+                "expected public: {pub_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_public_to_private_but_allows_same_origin_and_local_dev() {
+        assert_eq!(
+            check_literal_request("https://evil.example.com/", "http://127.0.0.1:8080/secret"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+        assert_eq!(
+            check_literal_request("https://evil.example.com/", "http://[::1]:3000/api"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+        assert_eq!(
+            check_literal_request("https://evil.example.com/", "http://192.168.1.1/admin"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+        assert_eq!(
+            check_literal_request("http://127.0.0.1:8080/", "http://127.0.0.1:8080/api"),
+            None
+        );
+        assert_eq!(
+            check_literal_request("http://localhost:3000/", "http://127.0.0.1:3001/v1"),
+            None
+        );
+        assert_eq!(
+            check_literal_request("https://evil.example.com/", "ws://127.0.0.1:9222/devtools"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+        assert_eq!(
+            check_literal_request("https://evil.example.com/", "wss://[::1]:3000/sock"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+    }
+
+    #[test]
+    fn catches_dns_rebinding_and_threatmetrix_cname() {
+        assert_eq!(
+            check_dns_result(
+                "https://rebind.attacker.example/",
+                "https://rebind.attacker.example/steal",
+                &["127.0.0.1".to_string()],
+                None
+            ),
+            Some(LanBlockReason::DnsRebinding)
+        );
+        assert_eq!(
+            check_dns_result(
+                "https://bank.example.com/",
+                "https://fp.bank.example.com/script.js",
+                &["203.0.113.5".to_string()],
+                Some("sub.online-metrix.net.")
+            ),
+            Some(LanBlockReason::CloakedTrackerCname)
+        );
+        assert_eq!(
+            check_dns_result(
+                "https://normal.example.com/",
+                "https://cdn.example.net/app.js",
+                &["93.184.216.34".to_string()],
+                Some("edge.cdn.example.net")
+            ),
+            None
+        );
+    }
+}

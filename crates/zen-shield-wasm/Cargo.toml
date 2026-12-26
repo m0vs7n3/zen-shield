@@ -1,0 +1,13 @@
+[package]
+name = "zen-shield-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin wasm32-unknown-unknown wrapper exposing zen-shield-core to WebExtensions."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zen-shield-core = { path = "../zen-shield-core" }

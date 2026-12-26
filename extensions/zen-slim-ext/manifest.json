@@ -1,0 +1,40 @@
+{
+  "manifest_version": 2,
+  "name": "zen-slim Tab Unloader",
+  "version": "0.2.0",
+  "description": "Zero-sacrifice Gecko memory compactor and surgical workspace-aware tab unloader backed by zen-slim Rust.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "zen-slim@neonbrowser.org",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "alarms",
+    "storage",
+    "nativeMessaging"
+  ],
+  "experiment_apis": {
+    "zenSlimEngine": {
+      "schema": "experiment-apis/zenSlimEngine.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "script": "experiment-apis/zenSlimEngine.js",
+        "paths": [["zenSlimEngine"]]
+      }
+    }
+  },
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_action": {
+    "default_icon": "icon.svg",
+    "default_title": "zen-slim",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "zen-shield-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable, zero-regex Rust privacy and security engine for zen-shield (URL cleaning, LAN/DNS-rebinding guard, heuristic tracker learner, UA/Referer shield)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

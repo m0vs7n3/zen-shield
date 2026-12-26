@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>zen-shield</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <img src="icon.svg" alt="" class="logo" width="24" height="24" />
+        <div class="brand-text">
+          <h1>zen-shield</h1>
+          <span id="wasm-status" class="pill"><i class="dot"></i><span>loading...</span></span>
+        </div>
+      </div>
+      <button id="pause-site" type="button" class="pill-btn">Pause Site</button>
+    </header>
+
+    <div class="site-strip">
+      <span class="site-label" id="site-host">Browser / Internal page</span>
+      <span class="site-meta" id="site-meta">0 content scripts</span>
+    </div>
+
+    <section class="stats">
+      <div class="stat stat-block">
+        <span class="label">Blocked</span>
+        <strong id="st-blocked">0</strong>
+      </div>
+      <div class="stat stat-cookie">
+        <span class="label">Cookieblk</span>
+        <strong id="st-cookie">0</strong>
+      </div>
+      <div class="stat stat-clean">
+        <span class="label">URLs Clean</span>
+        <strong id="st-urls">0</strong>
+      </div>
+      <div class="stat stat-learn">
+        <span class="label">Learned</span>
+        <strong id="st-learned">0</strong>
+      </div>
+    </section>
+
+    <section class="card modules">
+      <div class="card-head">
+        <span class="section-title">Protection Modules</span>
+      </div>
+      <label class="toggle-row">
+        <span class="toggle-text">Adaptive Tracker Learner</span>
+        <input id="m-heuristic" type="checkbox" class="toggle" />
+        <span class="track" aria-hidden="true"></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-text">LAN / IPv6 / DNS-Rebind Guard</span>
+        <input id="m-lan" type="checkbox" class="toggle" />
+        <span class="track" aria-hidden="true"></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-text">Smart URL &amp; Redirect Sanitizer</span>
+        <input id="m-url" type="checkbox" class="toggle" />
+        <span class="track" aria-hidden="true"></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-text">Cross-Origin Referer Trim</span>
+        <input id="m-ref" type="checkbox" class="toggle" />
+        <span class="track" aria-hidden="true"></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-text">Send Sec-GPC: 1</span>
+        <input id="m-gpc" type="checkbox" class="toggle" />
+        <span class="track" aria-hidden="true"></span>
+      </label>
+    </section>
+
+    <section class="card domains">
+      <div class="card-head">
+        <span class="section-title">3rd-Party Domains</span>
+        <span id="domain-count" class="count-badge">0</span>
+      </div>
+      <ul id="domain-list"><li class="empty">No 3rd-party domains detected yet</li></ul>
+    </section>
+
+    <section class="card identity">
+      <div class="card-head">
+        <span class="section-title">Identity &amp; Site Surgeon</span>
+      </div>
+      <div class="ua-box">
+        <label>
+          <span>UA (global)</span>
+          <select id="ua-global"></select>
+        </label>
+        <label>
+          <span>UA (this site)</span>
+          <select id="ua-site"></select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="btn-cache" type="button" class="secondary">Clear Cache <kbd>F9</kbd></button>
+        <button id="btn-wipe" type="button" class="danger">Wipe Site Data</button>
+        <button id="btn-burn" type="button" class="secondary">Burn on Close</button>
+        <button id="btn-canvas" type="button" class="secondary">Canvas Noise</button>
+      </div>
+    </section>
+
+    <footer id="toast">Single-pipeline Rust-WASM · zero static bloat</footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

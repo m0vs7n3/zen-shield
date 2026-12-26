@@ -1,0 +1,403 @@
+//! Smart URL tracking-parameter sanitizer & redirect unwrapper (upgraded ClearURLs).
+//!
+//! Pure string parsing (zero `regex` crate) with strict OAuth / SSO / payment /
+//! webhook bypass guards so logins, checkouts, and signed URLs never break.
+
+use serde::{Deserialize, Serialize};
+
+use crate::etld::extract_host;
+
+/// Path fragments that indicate auth, SSO, payment, or webhook flows.
+const BYPASS_PATH_FRAGMENTS: &[&str] = &[
+    "/oauth",
+    "/authorize",
+    "/callback",
+    "/sso",
+    "/saml",
+    "/oidc",
+    "/checkout",
+    "/payment",
+    "/stripe",
+    "/paypal",
+    "/webhook",
+    "/connect/token",
+    "/login/oauth",
+    "/signin-oidc",
+];
+
+/// Query parameter keys that indicate signed URLs, OAuth, SSO, or CSRF-bound flows.
+const BYPASS_QUERY_KEYS: &[&str] = &[
+    "code",
+    "state",
+    "id_token",
+    "access_token",
+    "refresh_token",
+    "samlrequest",
+    "samlresponse",
+    "oauth_token",
+    "oauth_verifier",
+    "signature",
+    "sig",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-goog-signature",
+    "stripe_signature",
+    "payment_intent",
+    "payment_intent_client_secret",
+    "client_secret",
+];
+
+/// Universal tracking query parameters safe to strip on non-auth URLs.
+const UNIVERSAL_TRACKING_PARAMS: &[&str] = &[
+    "fbclid",
+    "gclid",
+    "gclsrc",
+    "gbraid",
+    "wbraid",
+    "dclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "igsh",
+    "yclid",
+    "ysclid",
+    "_hsenc",
+    "_hsmi",
+    "hsctatracking",
+    "mkt_tok",
+    "twclid",
+    "ttclid",
+    "li_fat_id",
+    "vero_id",
+    "wickedid",
+    "rb_clickid",
+    "s_cid",
+    "icid",
+    "spm",
+    "scm",
+    "oly_anon_id",
+    "oly_enc_id",
+    "vero_conv",
+    "nr_email_referer",
+    "guccounter",
+    "guce_referrer",
+    "guce_referrer_sig",
+    "_openstat",
+    "ck_subscriber_id",
+    "elqtrackid",
+    "elqtrack",
+    "sc_src",
+    "sc_lid",
+    "sc_uid",
+    "sc_llid",
+    "sc_eh",
+    "epik",
+    "qclid",
+    "tblci",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanResult {
+    pub cleaned_url: String,
+    pub changed: bool,
+    pub removed_params: Vec<String>,
+    pub unwrapped_redirect: bool,
+    pub bypassed: bool,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn should_bypass(path: &str, query: &str) -> bool {
+    let path_lower = path.to_ascii_lowercase();
+    if BYPASS_PATH_FRAGMENTS
+        .iter()
+        .any(|frag| path_lower.contains(frag))
+    {
+        return true;
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        if BYPASS_QUERY_KEYS.contains(&key.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_unwrap_redirect(host: &str, path: &str, query: &str) -> Option<String> {
+    let h = host.to_ascii_lowercase();
+    let p = path.to_ascii_lowercase();
+
+    let target_keys: &[&str] =
+        if (h.starts_with("www.google.") || h.starts_with("google.")) && p == "/url" {
+            &["q", "url"]
+        } else if (h == "l.facebook.com" || h == "lm.facebook.com" || h == "l.instagram.com")
+            && p == "/l.php"
+        {
+            &["u"]
+        } else if h == "out.reddit.com" || h.ends_with(".safelinks.protection.outlook.com") {
+            &["url"]
+        } else if h == "www.youtube.com" && p == "/redirect" {
+            &["q"]
+        } else {
+            return None;
+        };
+
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let kl = k.to_ascii_lowercase();
+        if target_keys.contains(&kl.as_str()) {
+            let decoded = percent_decode(v);
+            if decoded.starts_with("https://") || decoded.starts_with("http://") {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn is_tracking_param(host: &str, key_lower: &str) -> bool {
+    if key_lower.starts_with("utm_") || UNIVERSAL_TRACKING_PARAMS.contains(&key_lower) {
+        return true;
+    }
+    // Site-specific rules
+    if host.contains("amazon.")
+        && (matches!(
+            key_lower,
+            "ref_"
+                | "qid"
+                | "sr"
+                | "crid"
+                | "sprefix"
+                | "tag"
+                | "linkcode"
+                | "linkid"
+                | "camp"
+                | "creative"
+                | "creativeasin"
+                | "dib"
+                | "dib_tag"
+                | "th"
+        ) || key_lower.starts_with("pd_rd_")
+            || key_lower.starts_with("pf_rd_"))
+    {
+        return true;
+    }
+    if (host.ends_with("youtube.com") || host == "youtu.be")
+        && matches!(key_lower, "si" | "pp" | "feature")
+    {
+        return true;
+    }
+    if (host.ends_with("twitter.com") || host.ends_with("x.com"))
+        && matches!(key_lower, "s" | "t" | "ref_src" | "ref_url")
+    {
+        return true;
+    }
+    if host.ends_with("reddit.com")
+        && matches!(key_lower, "share_id" | "rdt" | "ref" | "ref_source")
+    {
+        return true;
+    }
+    if host.ends_with("substack.com") && matches!(key_lower, "r" | "triedredirect") {
+        return true;
+    }
+    if host.ends_with("open.spotify.com") && matches!(key_lower, "si" | "nd") {
+        return true;
+    }
+    false
+}
+
+fn strip_amazon_ref_path(host: &str, path: &str) -> (String, bool) {
+    if !host.contains("amazon.") {
+        return (path.to_string(), false);
+    }
+    if let Some(idx) = path.find("/ref=") {
+        let stripped = &path[..idx];
+        return (
+            if stripped.is_empty() {
+                "/".to_string()
+            } else {
+                stripped.to_string()
+            },
+            true,
+        );
+    }
+    (path.to_string(), false)
+}
+
+/// Clean tracking query parameters and unwrap safe redirectors from `raw_url`.
+pub fn clean_url(raw_url: &str) -> CleanResult {
+    clean_url_depth(raw_url, 0)
+}
+
+fn clean_url_depth(raw_url: &str, depth: usize) -> CleanResult {
+    let unchanged = |bypassed: bool| CleanResult {
+        cleaned_url: raw_url.to_string(),
+        changed: false,
+        removed_params: Vec::new(),
+        unwrapped_redirect: false,
+        bypassed,
+    };
+
+    if depth > 3 || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://")) {
+        return unchanged(false);
+    }
+
+    let Some(host) = extract_host(raw_url) else {
+        return unchanged(false);
+    };
+
+    let (without_hash, hash) = match raw_url.split_once('#') {
+        Some((before, h)) => (before, Some(h)),
+        None => (raw_url, None),
+    };
+    let (base, query) = match without_hash.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => (without_hash, ""),
+    };
+
+    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    let path_start = base[scheme_end..]
+        .find('/')
+        .map(|i| scheme_end + i)
+        .unwrap_or(base.len());
+    let origin_part = &base[..path_start];
+    let path_part = &base[path_start..];
+
+    if should_bypass(path_part, query) {
+        return unchanged(true);
+    }
+
+    // Redirect unwrapping first
+    if !query.is_empty() {
+        if let Some(target) = try_unwrap_redirect(&host, path_part, query) {
+            let mut inner = clean_url_depth(&target, depth + 1);
+            inner.changed = true;
+            inner.unwrapped_redirect = true;
+            return inner;
+        }
+    }
+
+    let (clean_path, ref_path_removed) = strip_amazon_ref_path(&host, path_part);
+    let mut removed_params = Vec::new();
+    let mut kept_pairs = Vec::new();
+
+    if ref_path_removed {
+        removed_params.push("path:/ref=".to_string());
+    }
+
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let key = pair.split('=').next().unwrap_or("");
+            let key_lower = key.to_ascii_lowercase();
+            if is_tracking_param(&host, &key_lower) {
+                removed_params.push(key.to_string());
+            } else {
+                kept_pairs.push(pair);
+            }
+        }
+    }
+
+    if !ref_path_removed && removed_params.is_empty() {
+        return unchanged(false);
+    }
+
+    let mut out = format!("{origin_part}{clean_path}");
+    if !kept_pairs.is_empty() {
+        out.push('?');
+        out.push_str(&kept_pairs.join("&"));
+    }
+    if let Some(h) = hash {
+        out.push('#');
+        out.push_str(h);
+    }
+
+    CleanResult {
+        cleaned_url: out,
+        changed: true,
+        removed_params,
+        unwrapped_redirect: false,
+        bypassed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_universal_and_site_tracking_params() {
+        let r = clean_url("https://example.com/article?utm_source=x&fbclid=abc&keep=1#sec");
+        assert!(r.changed);
+        assert_eq!(r.cleaned_url, "https://example.com/article?keep=1#sec");
+        assert_eq!(r.removed_params, vec!["utm_source", "fbclid"]);
+
+        let amz = clean_url("https://www.amazon.com/dp/B001/ref=sr_1_1?qid=123&pd_rd_w=x&k=ssd");
+        assert_eq!(amz.cleaned_url, "https://www.amazon.com/dp/B001?k=ssd");
+
+        let yt = clean_url("https://youtu.be/dQw4w9WgXcQ?si=secret123&t=42");
+        assert_eq!(yt.cleaned_url, "https://youtu.be/dQw4w9WgXcQ?t=42");
+    }
+
+    #[test]
+    fn bypasses_oauth_sso_and_signed_urls() {
+        let oauth = "https://app.example.com/oauth/callback?code=abc&state=xyz&utm_source=keep";
+        let r = clean_url(oauth);
+        assert!(!r.changed);
+        assert!(r.bypassed);
+        assert_eq!(r.cleaned_url, oauth);
+
+        let s3 = "https://bucket.example.com/file.zip?X-Amz-Signature=deadbeef&utm_source=keep";
+        assert!(!clean_url(s3).changed);
+    }
+
+    #[test]
+    fn unwraps_redirectors_and_cleans_target() {
+        let fb = "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fpost%3Futm_campaign%3D1%26id%3D9&h=ATP";
+        let r = clean_url(fb);
+        assert!(r.unwrapped_redirect);
+        assert_eq!(r.cleaned_url, "https://example.com/post?id=9");
+
+        // Refuse non-http(s) javascript: redirects
+        let evil = "https://www.google.com/url?q=javascript%3Aalert(1)";
+        assert!(!clean_url(evil).unwrapped_redirect);
+    }
+}

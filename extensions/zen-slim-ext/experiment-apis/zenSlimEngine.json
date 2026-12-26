@@ -1,0 +1,22 @@
+[
+  {
+    "namespace": "zenSlimEngine",
+    "description": "Privileged Gecko/Zen engine hooks for zen-slim: per-tab PID mapping, native Zen/Gecko tab guards, and zero-loss minimizeMemoryUsage().",
+    "functions": [
+      {
+        "name": "getTabDetails",
+        "type": "function",
+        "description": "Return native tab metadata (including BrowsingContext osPids and Zen/Gecko protection flags) across all windows and workspaces.",
+        "parameters": [],
+        "async": true
+      },
+      {
+        "name": "minimizeMemory",
+        "type": "function",
+        "description": "Drop idle preloaded new-tab browser (if any) and invoke nsIMemoryReporterManager.minimizeMemoryUsage() across all processes without closing tabs.",
+        "parameters": [],
+        "async": true
+      }
+    ]
+  }
+]

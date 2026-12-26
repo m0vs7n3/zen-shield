@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>zen-slim</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <img src="icon.svg" alt="" class="logo" width="24" height="24" />
+        <div class="brand-text">
+          <h1>zen-slim</h1>
+          <span id="host-status" class="pill"><i class="dot"></i><span>connecting...</span></span>
+        </div>
+      </div>
+      <label class="switch" title="Enable automatic memory supervision">
+        <input id="enabled" type="checkbox" class="toggle" checked />
+        <span class="track" aria-hidden="true"></span>
+        <span class="switch-label">Auto</span>
+      </label>
+    </header>
+
+    <section class="metrics-card">
+      <div class="metrics">
+        <div class="metric">
+          <span class="label">Zen PSS</span>
+          <strong id="pss">—</strong>
+        </div>
+        <div class="metric">
+          <span class="label">Procs</span>
+          <strong id="procs">—</strong>
+        </div>
+        <div class="metric">
+          <span class="label">Live / Frozen</span>
+          <strong id="tabs">—</strong>
+        </div>
+      </div>
+      <div class="gauge-wrap">
+        <div class="gauge-track">
+          <div id="gauge-fill" class="gauge-fill" style="width: 0%"></div>
+          <div id="gauge-soft" class="gauge-marker" hidden></div>
+        </div>
+        <div class="gauge-caption">
+          <span id="gauge-state">Measuring memory headroom...</span>
+          <span id="gauge-target">—</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button id="compact-now" type="button" class="accent">Compact RAM (Zero-Loss)</button>
+      <div class="action-row">
+        <button id="freeze-hidden" type="button" class="primary">Freeze Hidden</button>
+        <button id="freeze-all" type="button" class="secondary">Freeze Background</button>
+      </div>
+    </section>
+
+    <section id="top-tabs-section" class="card top-tabs" hidden>
+      <div class="card-head">
+        <span class="section-title">Heaviest Live Tabs (Linux PSS)</span>
+        <span id="top-count" class="count-badge">0</span>
+      </div>
+      <ul id="top-tabs-list"></ul>
+    </section>
+
+    <details class="card settings-panel">
+      <summary>
+        <span>Thresholds &amp; Idle Policy</span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </summary>
+      <div class="settings-body">
+        <label>
+          <span>Zero-loss compact (MiB)</span>
+          <input id="soft-minimize" type="number" min="0" step="100" />
+        </label>
+        <label>
+          <span>Hard ceiling discard (MiB)</span>
+          <input id="pss-ceiling" type="number" min="0" step="100" />
+        </label>
+        <label>
+          <span>Active workspace idle (s)</span>
+          <input id="active-idle" type="number" min="10" step="10" />
+        </label>
+        <label>
+          <span>Hidden workspace idle (s)</span>
+          <input id="hidden-idle" type="number" min="10" step="10" />
+        </label>
+        <label class="toggle-row">
+          <span class="toggle-text">Protect pinned &amp; essential tabs</span>
+          <input id="protect-pinned" type="checkbox" class="toggle" />
+          <span class="track" aria-hidden="true"></span>
+        </label>
+        <button id="save" type="button" class="secondary">Save &amp; Run Check</button>
+      </div>
+    </details>
+
+    <footer id="footer">—</footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

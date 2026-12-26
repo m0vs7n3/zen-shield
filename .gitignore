@@ -1,0 +1,12 @@
+/target
+*.swp
+*.swo
+.DS_Store
+**/__pycache__/
+*.pyc
+/bench-results
+/tmp-*
+/tmp-bench-*
+/extensions/zen-slim-ext/dist
+/extensions/zen-shield-ext/dist
+/extensions/zen-shield-ext/zen_shield.wasm

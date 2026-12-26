@@ -1,0 +1,45 @@
+{
+  "manifest_version": 2,
+  "name": "zen-shield",
+  "version": "0.1.0",
+  "description": "Modular Rust-WASM privacy & security engine: adaptive heuristic tracker learner, LAN/IPv6/DNS-rebinding guard, smart URL sanitizer, UA/Referer/GPC shield, and site data surgeon.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "zen-shield@neonbrowser.org",
+      "strict_min_version": "115.0"
+    }
+  },
+  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "dns",
+    "tabs",
+    "storage",
+    "browsingData",
+    "clipboardWrite",
+    "contextMenus",
+    "notifications",
+    "<all_urls>"
+  ],
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "background": {
+    "scripts": ["wasm_bridge.js", "background.js"]
+  },
+  "browser_action": {
+    "default_icon": "icon.svg",
+    "default_title": "zen-shield",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "clear-cache": {
+      "suggested_key": {
+        "default": "F9"
+      },
+      "description": "Clear browser cache and reload active tab"
+    }
+  }
+}
