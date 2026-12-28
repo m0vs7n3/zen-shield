@@ -2,108 +2,108 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>zen-shield</title>
+  <meta name="viewport" content="width=360, initial-scale=1" />
+  <title>Zen Shield</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="shell">
-    <header>
-      <div class="brand">
+  <div id="app" class="shell">
+    <header class="header">
+      <div class="header-main">
         <img src="icon.svg" alt="" class="logo" width="24" height="24" />
-        <div class="brand-text">
-          <h1>zen-shield</h1>
-          <span id="wasm-status" class="pill"><i class="dot"></i><span>loading...</span></span>
-        </div>
+        <h1 class="title">Zen Shield</h1>
+        <span id="status-pill" class="pill is-loading" role="status">
+          <i class="dot" aria-hidden="true"></i>
+          <span id="status-text">Starting…</span>
+        </span>
       </div>
-      <button id="pause-site" type="button" class="pill-btn">Pause Site</button>
+      <button id="clear-cache-btn" type="button" class="btn btn-secondary btn-block" data-fk="clear-cache">
+        Clear cache &amp; reload
+      </button>
     </header>
 
-    <div class="site-strip">
-      <span class="site-label" id="site-host">Browser / Internal page</span>
-      <span class="site-meta" id="site-meta">0 content scripts</span>
+    <div id="loading-card" class="card loading-card">
+      <p>Starting…</p>
     </div>
 
-    <section class="stats">
-      <div class="stat stat-block">
-        <span class="label">Blocked</span>
-        <strong id="st-blocked">0</strong>
+    <div id="error-banner" class="banner-error" role="alert" hidden>
+      <div class="banner-row">
+        <span class="banner-text">Protection unavailable — </span>
+        <button id="retry-btn" type="button" class="btn btn-small" data-fk="retry">Retry</button>
       </div>
-      <div class="stat stat-cookie">
-        <span class="label">Cookieblk</span>
-        <strong id="st-cookie">0</strong>
-      </div>
-      <div class="stat stat-clean">
-        <span class="label">URLs Clean</span>
-        <strong id="st-urls">0</strong>
-      </div>
-      <div class="stat stat-learn">
-        <span class="label">Learned</span>
-        <strong id="st-learned">0</strong>
-      </div>
-    </section>
+      <details id="error-details" class="drawer">
+        <summary>Details</summary>
+        <pre id="error-detail" class="detail-text"></pre>
+      </details>
+    </div>
 
-    <section class="card modules">
-      <div class="card-head">
-        <span class="section-title">Protection Modules</span>
-      </div>
-      <label class="toggle-row">
-        <span class="toggle-text">Adaptive Tracker Learner</span>
-        <input id="m-heuristic" type="checkbox" class="toggle" />
-        <span class="track" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span class="toggle-text">LAN / IPv6 / DNS-Rebind Guard</span>
-        <input id="m-lan" type="checkbox" class="toggle" />
-        <span class="track" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span class="toggle-text">Smart URL &amp; Redirect Sanitizer</span>
-        <input id="m-url" type="checkbox" class="toggle" />
-        <span class="track" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span class="toggle-text">Cross-Origin Referer Trim</span>
-        <input id="m-ref" type="checkbox" class="toggle" />
-        <span class="track" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span class="toggle-text">Send Sec-GPC: 1</span>
-        <input id="m-gpc" type="checkbox" class="toggle" />
-        <span class="track" aria-hidden="true"></span>
-      </label>
-    </section>
-
-    <section class="card domains">
-      <div class="card-head">
-        <span class="section-title">3rd-Party Domains</span>
-        <span id="domain-count" class="count-badge">0</span>
-      </div>
-      <ul id="domain-list"><li class="empty">No 3rd-party domains detected yet</li></ul>
-    </section>
-
-    <section class="card identity">
-      <div class="card-head">
-        <span class="section-title">Identity &amp; Site Surgeon</span>
-      </div>
-      <div class="ua-box">
-        <label>
-          <span>UA (global)</span>
-          <select id="ua-global"></select>
+    <div id="content" class="content" hidden>
+      <section class="card site-card" aria-labelledby="site-heading">
+        <div class="site-head">
+          <div class="site-title-wrap">
+            <h2 id="site-heading" class="section-title">Current site</h2>
+            <span id="site-host" class="site-host">Internal page</span>
+          </div>
+          <span id="site-paused-badge" class="tag tag-warn" hidden>Paused</span>
+        </div>
+        <p id="site-note" class="site-note" hidden>Site controls unavailable</p>
+        <div class="site-actions">
+          <button id="pause-btn" type="button" class="btn btn-primary" data-fk="site-pause">Pause on this site</button>
+          <button id="wipe-btn" type="button" class="btn btn-danger" data-fk="site-wipe">Clear site data</button>
+        </div>
+        <div id="wipe-confirm" class="confirm-box" hidden>
+          <p id="wipe-confirm-text" class="confirm-text"></p>
+          <div class="confirm-actions">
+            <button id="wipe-cancel-btn" type="button" class="btn btn-secondary" data-fk="wipe-cancel">Cancel</button>
+            <button id="wipe-confirm-btn" type="button" class="btn btn-danger" data-fk="wipe-confirm">Clear data</button>
+          </div>
+        </div>
+        <label id="site-burn-row" class="toggle-row site-burn">
+          <span class="toggle-text">
+            <span class="toggle-label">Burn on close</span>
+            <span class="toggle-hint">Clear this site's data when its last tab closes</span>
+          </span>
+          <input id="burn-toggle" class="toggle" type="checkbox" data-fk="site-burn" />
+          <span class="track" aria-hidden="true"></span>
         </label>
-        <label>
-          <span>UA (this site)</span>
-          <select id="ua-site"></select>
-        </label>
-      </div>
-      <div class="actions">
-        <button id="btn-cache" type="button" class="secondary">Clear Cache <kbd>F9</kbd></button>
-        <button id="btn-wipe" type="button" class="danger">Wipe Site Data</button>
-        <button id="btn-burn" type="button" class="secondary">Burn on Close</button>
-        <button id="btn-canvas" type="button" class="secondary">Canvas Noise</button>
-      </div>
-    </section>
+      </section>
 
-    <footer id="toast">Single-pipeline Rust-WASM · zero static bloat</footer>
+      <section class="stats" aria-label="Protection stats">
+        <div class="stat">
+          <span class="stat-label">Blocked</span>
+          <strong class="stat-value" id="stat-blocked">0</strong>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Cookie-blocked</span>
+          <strong class="stat-value" id="stat-cookieblocked">0</strong>
+        </div>
+        <div class="stat">
+          <span class="stat-label">URLs cleaned</span>
+          <strong class="stat-value" id="stat-urls">0</strong>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Learned trackers</span>
+          <strong class="stat-value" id="stat-learned">0</strong>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="protection-heading">
+        <h2 id="protection-heading" class="section-title">Protection</h2>
+        <div id="protection-toggles" class="toggle-list"></div>
+      </section>
+
+      <details id="domain-drawer" class="card drawer-card" open>
+        <summary class="drawer-summary">
+          <span class="summary-inner">
+            <span class="section-title">Domain rules</span>
+            <span id="domain-count" class="count-badge">0</span>
+          </span>
+        </summary>
+        <ul id="domain-list" class="domain-list"></ul>
+      </details>
+    </div>
+
+    <footer id="footer-status" class="footer" role="status" aria-live="polite" aria-atomic="true">Changes save automatically.</footer>
   </div>
   <script src="popup.js"></script>
 </body>
