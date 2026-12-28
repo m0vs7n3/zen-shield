@@ -6,6 +6,7 @@ const IDLE_ALARM = "zen-slim-idle-tick";
 const IDLE_PERIOD_MINUTES = 5;
 const POWER_EXT_ID = "zen-slim-power@neonbrowser.org";
 const POWER_TIMEOUT_MS = 400;
+const POWER_COMPACT_TIMEOUT_MS = 15000;
 const MIN_IDLE_MINUTES = 15;
 const MAX_IDLE_MINUTES = 720;
 
@@ -27,6 +28,7 @@ let powerStatus = {
   memory: null,
 };
 let lastAction = null;
+let compactInFlight = false;
 
 function ok(data) {
   return { ok: true, data };
@@ -37,13 +39,15 @@ function fail(code, message) {
 }
 
 function clampMinutes(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return DEFAULT_CONFIG.idleHiddenMinutes;
-  return Math.min(MAX_IDLE_MINUTES, Math.max(MIN_IDLE_MINUTES, Math.round(n)));
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_CONFIG.idleHiddenMinutes;
+  }
+  return Math.min(MAX_IDLE_MINUTES, Math.max(MIN_IDLE_MINUTES, Math.round(value)));
 }
 
 function normalizeHostEntry(entry) {
-  let s = String(entry || "").trim().toLowerCase();
+  if (typeof entry !== "string") return null;
+  let s = entry.trim().toLowerCase();
   if (!s) return null;
   if (s.includes("://")) {
     try {
@@ -96,9 +100,9 @@ function normalizeConfig(raw) {
   let minutes = DEFAULT_CONFIG.idleHiddenMinutes;
   if (src.idleHiddenMinutes !== undefined) {
     minutes = clampMinutes(src.idleHiddenMinutes);
-  } else if (src.hidden_ws_idle_secs !== undefined) {
+  } else if (typeof src.hidden_ws_idle_secs === "number") {
     // Migrate the old schema-1 idle-seconds field.
-    minutes = clampMinutes(Number(src.hidden_ws_idle_secs) / 60);
+    minutes = clampMinutes(src.hidden_ws_idle_secs / 60);
   }
 
   const protectPinned =
@@ -237,7 +241,7 @@ function withTimeout(promise, ms) {
   });
 }
 
-async function powerCall(message) {
+async function powerCall(message, timeoutMs = POWER_TIMEOUT_MS) {
   if (
     !browser.runtime ||
     typeof browser.runtime.sendMessage !== "function"
@@ -247,7 +251,7 @@ async function powerCall(message) {
   try {
     const resp = await withTimeout(
       browser.runtime.sendMessage(POWER_EXT_ID, message),
-      POWER_TIMEOUT_MS
+      timeoutMs
     );
     if (!resp || typeof resp !== "object" || resp.ok !== true) {
       return null;
@@ -256,6 +260,13 @@ async function powerCall(message) {
   } catch (_e) {
     return null;
   }
+}
+
+async function pushPowerPolicy() {
+  await powerCall(
+    { type: "powerPolicy", config: configSnapshot() },
+    POWER_TIMEOUT_MS
+  );
 }
 
 async function probePower() {
@@ -270,6 +281,15 @@ async function probePower() {
     return powerStatus;
   }
   const data = resp.data;
+  if (data.error === "engine_unavailable") {
+    powerStatus = {
+      available: false,
+      connected: false,
+      error: "engine_unavailable",
+      memory: null,
+    };
+    return powerStatus;
+  }
   const memory = validatePowerMemory(data.memory);
   const connected = data.connected === true && memory !== null;
   const error =
@@ -384,7 +404,7 @@ async function runIdleTick() {
   return freed;
 }
 
-async function freezeTabs(onlyHidden) {
+async function freezeTabs(kind) {
   let tabs = [];
   try {
     tabs = await browser.tabs.query({});
@@ -394,12 +414,11 @@ async function freezeTabs(onlyHidden) {
   const ids = [];
   for (const tab of Array.isArray(tabs) ? tabs : []) {
     if (!isEligibleTab(tab, config)) continue;
-    if (onlyHidden && tab.hidden !== true) continue;
     ids.push(tab.id);
   }
   const freed = await discardTabs(ids);
   lastAction = {
-    kind: onlyHidden ? "freezeHidden" : "freezeOther",
+    kind,
     freed,
     at: Date.now(),
   };
@@ -408,52 +427,78 @@ async function freezeTabs(onlyHidden) {
 }
 
 async function compactAction() {
-  const status = await probePower();
-  if (!status.available) {
-    return fail("power_unavailable", "Power companion is not installed");
+  if (compactInFlight) {
+    return fail("busy", "Memory compaction is already running");
   }
-  if (!status.connected) {
-    return fail("power_unavailable", "Native memory engine is offline");
+  compactInFlight = true;
+  try {
+    const status = await probePower();
+    if (!status.available) {
+      if (status.error === "engine_unavailable") {
+        return fail("engine_unavailable", "Zen engine interface is unavailable");
+      }
+      return fail("power_unavailable", "Power companion is not installed");
+    }
+    if (!status.connected) {
+      return fail("power_unavailable", "Native memory engine is offline");
+    }
+    const resp = await powerCall(
+      { type: "powerCompact" },
+      POWER_COMPACT_TIMEOUT_MS
+    );
+    if (
+      !resp ||
+      !resp.data ||
+      typeof resp.data.freed !== "number" ||
+      !Number.isFinite(resp.data.freed)
+    ) {
+      return fail("power_unavailable", "Native memory engine did not respond");
+    }
+    const freed = resp.data.freed;
+    lastAction = { kind: "compact", freed, at: Date.now() };
+    return ok({ freed, mode: "power" });
+  } finally {
+    compactInFlight = false;
   }
-  const resp = await powerCall({ type: "powerCompact" });
-  if (
-    !resp ||
-    !resp.data ||
-    typeof resp.data.freed !== "number" ||
-    !Number.isFinite(resp.data.freed)
-  ) {
-    return fail("power_unavailable", "Native memory engine did not respond");
-  }
-  const freed = resp.data.freed;
-  lastAction = { kind: "compact", freed, at: Date.now() };
-  return ok({ freed, mode: "power" });
 }
 
 async function updateConfig(patch) {
   const merged =
     patch && typeof patch === "object" ? { ...config, ...patch } : config;
-  config = normalizeConfig(merged);
+  const next = normalizeConfig(merged);
   try {
-    await browser.storage.local.set({ [CONFIG_KEY]: configSnapshot() });
+    await browser.storage.local.set({ [CONFIG_KEY]: { ...next, allowlistHosts: next.allowlistHosts.slice() } });
   } catch (_e) {
-    // Keep in-memory config even if storage fails.
+    return fail("storage_failed", "Could not save settings");
   }
+  config = next;
   await syncAlarm();
   await updateBadge();
+  pushPowerPolicy().catch(() => {
+    // Companion may not be installed.
+  });
   return ok({ config: configSnapshot() });
 }
 
 async function loadConfig() {
+  let raw;
   try {
     const stored = await browser.storage.local.get(CONFIG_KEY);
-    const raw = stored ? stored[CONFIG_KEY] : undefined;
-    const normalized = normalizeConfig(raw);
-    config = normalized;
-    if (raw !== undefined && JSON.stringify(raw) !== JSON.stringify(normalized)) {
-      await browser.storage.local.set({ [CONFIG_KEY]: configSnapshot() });
-    }
+    raw = stored ? stored[CONFIG_KEY] : undefined;
   } catch (_e) {
     config = normalizeConfig({});
+    return;
+  }
+  const normalized = normalizeConfig(raw);
+  config = normalized;
+  if (raw !== undefined && JSON.stringify(raw) !== JSON.stringify(normalized)) {
+    try {
+      await browser.storage.local.set({
+        [CONFIG_KEY]: configSnapshot(),
+      });
+    } catch (_e) {
+      // Keep the validated in-memory config even if migration persistence fails.
+    }
   }
 }
 
@@ -471,10 +516,11 @@ async function handleMessage(msg) {
     }
     case "action": {
       if (msg.action === "freezeHidden") {
-        return freezeTabs(true);
+        return freezeTabs("freezeHidden");
       }
       if (msg.action === "freezeOther") {
-        return freezeTabs(false);
+        // Legacy wire alias: same background-tab eligibility.
+        return freezeTabs("freezeOther");
       }
       if (msg.action === "compact") {
         return compactAction();
@@ -490,16 +536,40 @@ async function handleMessage(msg) {
   }
 }
 
+async function handleExternalMessage(msg, sender) {
+  if (!sender || sender.id !== POWER_EXT_ID) {
+    return fail("forbidden", "Unauthorized sender");
+  }
+  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
+    return fail("bad_request", "Invalid request");
+  }
+  if (msg.type === "powerPolicyRequest") {
+    return ok({ config: configSnapshot() });
+  }
+  return fail("unknown_message", "Unknown message type");
+}
+
 async function init() {
   await loadConfig();
   await syncAlarm();
   await probePower();
   await updateBadge();
+  pushPowerPolicy().catch(() => {
+    // Companion may not be installed.
+  });
 }
 
 browser.runtime.onMessage.addListener((msg) =>
   handleMessage(msg).catch(() => fail("internal_error", "Request failed"))
 );
+
+if (browser.runtime.onMessageExternal?.addListener) {
+  browser.runtime.onMessageExternal.addListener((msg, sender) =>
+    handleExternalMessage(msg, sender).catch(() =>
+      fail("internal_error", "Request failed")
+    )
+  );
+}
 
 if (browser.alarms?.onAlarm?.addListener) {
   browser.alarms.onAlarm.addListener((alarm) => {

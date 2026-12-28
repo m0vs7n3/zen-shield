@@ -22,7 +22,6 @@ const statActive = el("stat-active");
 const statSleeping = el("stat-sleeping");
 const statEligible = el("stat-eligible");
 const freezeHiddenBtn = el("freeze-hidden");
-const freezeOtherBtn = el("freeze-other");
 const compactRow = el("compact-row");
 const compactBtn = el("compact");
 const compactReason = el("compact-reason");
@@ -109,6 +108,12 @@ function friendlyError(err) {
       return "Power engine is offline — try Retry.";
     case "compact_failed":
       return "Memory compaction failed — try again.";
+    case "busy":
+      return "Memory compaction is already running.";
+    case "storage_failed":
+      return "Could not save settings — try again.";
+    case "engine_unavailable":
+      return "Zen engine interface unavailable.";
     case "tabs_unavailable":
       return "Could not read open tabs — try again.";
     case "unknown_action":
@@ -242,6 +247,9 @@ function applyState(state) {
     clearPowerNumbers();
     compactReason.hidden = true;
     compactReason.textContent = "";
+    if (state.power && state.power.error === "engine_unavailable") {
+      showBanner("Power engine unavailable — running in basic mode.");
+    }
   }
 
   applyConfigToForm(state.config);
@@ -324,11 +332,10 @@ async function saveSettings() {
   }
 }
 
-async function runAction(action, label) {
+async function runAction(action) {
   if (actionBusy) return;
   actionBusy = true;
   freezeHiddenBtn.disabled = true;
-  freezeOtherBtn.disabled = true;
   compactBtn.disabled = true;
   try {
     const resp = await send({ type: "action", action });
@@ -340,14 +347,8 @@ async function runAction(action, label) {
     if (action === "freezeHidden") {
       showToast(
         freed > 0
-          ? `Slept ${freed} hidden tab${freed === 1 ? "" : "s"}`
-          : "No hidden tabs to sleep"
-      );
-    } else if (action === "freezeOther") {
-      showToast(
-        freed > 0
-          ? `Slept ${freed} other tab${freed === 1 ? "" : "s"}`
-          : "No other tabs to sleep"
+          ? `Slept ${freed} background tab${freed === 1 ? "" : "s"}`
+          : "No background tabs to sleep"
       );
     } else {
       showToast(freed > 0 ? `Compacted memory — ${freed} MiB freed` : "Compacted memory");
@@ -355,10 +356,8 @@ async function runAction(action, label) {
   } finally {
     actionBusy = false;
     freezeHiddenBtn.disabled = false;
-    freezeOtherBtn.disabled = false;
     await refresh();
   }
-  void label;
 }
 
 autoDiscard.addEventListener("change", markDirty);
@@ -379,15 +378,11 @@ saveBtn.addEventListener("click", () => {
 });
 
 freezeHiddenBtn.addEventListener("click", () => {
-  runAction("freezeHidden", "Freeze hidden tabs").catch(() => {});
-});
-
-freezeOtherBtn.addEventListener("click", () => {
-  runAction("freezeOther", "Freeze other tabs").catch(() => {});
+  runAction("freezeHidden").catch(() => {});
 });
 
 compactBtn.addEventListener("click", () => {
-  runAction("compact", "Compact memory").catch(() => {});
+  runAction("compact").catch(() => {});
 });
 
 async function retryEngine() {

@@ -67,6 +67,43 @@ function safeCall(fn, fallback) {
   }
 }
 
+function hasSplitMarker(node) {
+  if (!node) return false;
+  return Boolean(
+    safeCall(() => node.hasAttribute?.("zen-split") === true, false) ||
+      safeCall(() => {
+        const value = node.getAttribute?.("zen-split");
+        return value !== null && value !== undefined;
+      }, false)
+  );
+}
+
+function detectZenSplit(tab) {
+  if (hasSplitMarker(tab)) return true;
+  const browser = safeCall(() => tab.linkedBrowser, null);
+  if (hasSplitMarker(browser)) return true;
+  for (const node of [browser, tab]) {
+    if (!node) continue;
+    const container = safeCall(
+      () =>
+        typeof node.closest === "function"
+          ? node.closest(".browserSidebarContainer")
+          : null,
+      null
+    );
+    if (hasSplitMarker(container)) return true;
+    const splitContainers = safeCall(
+      () =>
+        typeof node.querySelectorAll === "function"
+          ? node.querySelectorAll(".browserSidebarContainer[zen-split]")
+          : null,
+      null
+    );
+    if (splitContainers && splitContainers.length > 0) return true;
+  }
+  return false;
+}
+
 this.zenSlimEngine = class extends ExtensionAPI {
   getAPI(context) {
     if (!context || !context.extension) {
@@ -180,7 +217,7 @@ this.zenSlimEngine = class extends ExtensionAPI {
               let isPiP = false;
               safeCall(() => {
                 workspaceId = String(tab.getAttribute?.("zen-workspace-id") || "");
-                isSplit = Boolean(tab.hasAttribute?.("zen-split"));
+                isSplit = detectZenSplit(tab);
                 isEssential = Boolean(tab.hasAttribute?.("zen-essential"));
                 isGlance = Boolean(tab.hasAttribute?.("zen-glance-tab"));
                 isEmptyTab = Boolean(tab.hasAttribute?.("zen-empty-tab"));

@@ -1,12 +1,16 @@
 "use strict";
 
 const HOST_NAME = "zen_slim_host";
+const BASELINE_EXT_ID = "zen-slim@neonbrowser.org";
 const POWER_ALARM = "zen-slim-power-tick";
 const POWER_CONFIG_KEY = "powerConfig";
 const POWER_CONFIG_SCHEMA = 1;
 const HOST_TIMEOUT_MS = 2000;
+const POLICY_TIMEOUT_MS = 400;
 const MAX_PRESSURE_DISCARDS_PER_TICK = 4;
 const TICK_PERIOD_MINUTES = 1;
+const MIN_THRESHOLD_MIB = 64;
+const MAX_THRESHOLD_MIB = 1024 * 1024;
 
 const DEFAULT_POWER_CONFIG = {
   schema: POWER_CONFIG_SCHEMA,
@@ -21,6 +25,7 @@ let lastPressurePolicy = {
   protectAudible: true,
   allowlistHosts: [],
 };
+let pushedBaselinePolicy = null;
 
 let port = null;
 let pendingRequests = [];
@@ -34,25 +39,41 @@ function fail(code, message) {
   return { ok: false, error: { code, message } };
 }
 
-function clampNumber(value, fallback, min, max) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  const rounded = Math.round(n);
-  return Math.min(max, Math.max(min, rounded));
+function strictBool(value, fallback) {
+  if (value === true) return true;
+  if (value === false) return false;
+  return fallback;
+}
+
+function strictThreshold(value, fallback) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return Math.min(
+    MAX_THRESHOLD_MIB,
+    Math.max(MIN_THRESHOLD_MIB, Math.round(value))
+  );
 }
 
 function normalizePowerConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   return {
     schema: POWER_CONFIG_SCHEMA,
-    enabled: typeof src.enabled === "boolean" ? src.enabled : true,
-    pssCeilingMib: clampNumber(src.pssCeilingMib, 1200, 0, 1024 * 1024),
-    minAvailRamMib: clampNumber(src.minAvailRamMib, 2048, 0, 1024 * 1024),
+    enabled: strictBool(src.enabled, true),
+    pssCeilingMib: strictThreshold(
+      src.pssCeilingMib,
+      DEFAULT_POWER_CONFIG.pssCeilingMib
+    ),
+    minAvailRamMib: strictThreshold(
+      src.minAvailRamMib,
+      DEFAULT_POWER_CONFIG.minAvailRamMib
+    ),
   };
 }
 
 function normalizeHostEntry(entry) {
-  let s = String(entry || "").trim().toLowerCase();
+  if (typeof entry !== "string") return null;
+  let s = entry.trim().toLowerCase();
   if (!s) return null;
   if (s.includes("://")) {
     try {
@@ -98,27 +119,107 @@ function sanitizeAllowlist(raw) {
 function normalizePressureConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   return {
-    pssCeilingMib: clampNumber(src.pssCeilingMib, powerConfig.pssCeilingMib, 0, 1024 * 1024),
-    minAvailRamMib: clampNumber(src.minAvailRamMib, powerConfig.minAvailRamMib, 0, 1024 * 1024),
-    protectPinned:
-      typeof src.protectPinned === "boolean" ? src.protectPinned : lastPressurePolicy.protectPinned,
-    protectAudible:
-      typeof src.protectAudible === "boolean"
-        ? src.protectAudible
-        : lastPressurePolicy.protectAudible,
-    allowlistHosts: Array.isArray(src.allowlistHosts)
-      ? sanitizeAllowlist(src.allowlistHosts)
-      : lastPressurePolicy.allowlistHosts.slice(),
+    pssCeilingMib: strictThreshold(
+      src.pssCeilingMib,
+      powerConfig.pssCeilingMib
+    ),
+    minAvailRamMib: strictThreshold(
+      src.minAvailRamMib,
+      powerConfig.minAvailRamMib
+    ),
+    protectPinned: strictBool(
+      src.protectPinned,
+      lastPressurePolicy.protectPinned
+    ),
+    protectAudible: strictBool(
+      src.protectAudible,
+      lastPressurePolicy.protectAudible
+    ),
+    allowlistHosts:
+      Array.isArray(src.allowlistHosts) || typeof src.allowlistHosts === "string"
+        ? sanitizeAllowlist(src.allowlistHosts)
+        : lastPressurePolicy.allowlistHosts.slice(),
   };
 }
 
-function tickPolicy() {
+function normalizeBaselinePolicy(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    enabled: src.enabled === true,
+    protectPinned: strictBool(src.protectPinned, true),
+    protectAudible: strictBool(src.protectAudible, true),
+    allowlistHosts: sanitizeAllowlist(src.allowlistHosts),
+  };
+}
+
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("timeout"));
+    }, ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function requestBaselinePolicy() {
+  if (
+    !browser.runtime ||
+    typeof browser.runtime.sendMessage !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const resp = await withTimeout(
+      browser.runtime.sendMessage(BASELINE_EXT_ID, {
+        type: "powerPolicyRequest",
+      }),
+      POLICY_TIMEOUT_MS
+    );
+    if (
+      !resp ||
+      typeof resp !== "object" ||
+      resp.ok !== true ||
+      !resp.data ||
+      typeof resp.data !== "object" ||
+      !resp.data.config ||
+      typeof resp.data.config !== "object"
+    ) {
+      return null;
+    }
+    return normalizeBaselinePolicy(resp.data.config);
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function effectiveTickPolicy() {
+  const pulled = await requestBaselinePolicy();
+  const baseline = pulled || pushedBaselinePolicy;
+  if (!baseline || baseline.enabled !== true) {
+    return null;
+  }
   return {
     pssCeilingMib: powerConfig.pssCeilingMib,
     minAvailRamMib: powerConfig.minAvailRamMib,
-    protectPinned: lastPressurePolicy.protectPinned,
-    protectAudible: lastPressurePolicy.protectAudible,
-    allowlistHosts: lastPressurePolicy.allowlistHosts.slice(),
+    protectPinned: baseline.protectPinned,
+    protectAudible: baseline.protectAudible,
+    allowlistHosts: baseline.allowlistHosts.slice(),
   };
 }
 
@@ -315,6 +416,23 @@ async function probeHost() {
   return publicState();
 }
 
+function engineAvailable() {
+  const engine = browser.zenSlimEngine;
+  return Boolean(
+    engine &&
+      typeof engine.getTabDetails === "function" &&
+      typeof engine.minimizeMemory === "function"
+  );
+}
+
+async function probePowerStatus() {
+  if (!engineAvailable()) {
+    clearMemory("engine_unavailable");
+    return { connected: false, error: "engine_unavailable", memory: null };
+  }
+  return await probeHost();
+}
+
 function isHttpUrl(url) {
   const lower = String(url || "").toLowerCase();
   return lower.startsWith("http://") || lower.startsWith("https://");
@@ -429,7 +547,7 @@ function isUnderPressure(memory, cfg) {
 }
 
 async function pressureDiscard(policy) {
-  const status = await probeHost();
+  const status = await probePowerStatus();
   if (!status.memory || !isUnderPressure(status.memory, policy)) {
     return { freed: 0, memory: status.memory };
   }
@@ -445,15 +563,18 @@ async function pressureDiscard(policy) {
 }
 
 async function compactMemory() {
-  const status = await probeHost();
-  if (!status.connected) {
-    return fail("host_unavailable", "Native memory host is unavailable");
-  }
-  if (
-    !browser.zenSlimEngine ||
-    typeof browser.zenSlimEngine.minimizeMemory !== "function"
-  ) {
+  if (!engineAvailable()) {
     return fail("engine_unavailable", "Zen engine interface is unavailable");
+  }
+  const status = await probePowerStatus();
+  if (!status.connected) {
+    if (status.error === "engine_unavailable") {
+      return fail("engine_unavailable", "Zen engine interface is unavailable");
+    }
+    return fail(
+      "host_unavailable",
+      status.error || "Native memory host is unavailable"
+    );
   }
   const before = status.memory;
   let res = null;
@@ -465,7 +586,7 @@ async function compactMemory() {
   if (res && res.ok === false) {
     return fail("compact_failed", "Memory compaction is unavailable");
   }
-  const after = await probeHost();
+  const after = await probePowerStatus();
   let freed = 0;
   if (before && after.memory) {
     const delta = before.browserPssMib - after.memory.browserPssMib;
@@ -478,23 +599,48 @@ async function compactMemory() {
 
 async function runPowerTick() {
   if (!powerConfig.enabled) {
-    await probeHost();
+    await probePowerStatus();
     return;
   }
-  await pressureDiscard(tickPolicy());
+  if (!engineAvailable()) {
+    clearMemory("engine_unavailable");
+    return;
+  }
+  const policy = await effectiveTickPolicy();
+  if (!policy) {
+    await probePowerStatus();
+    return;
+  }
+  await pressureDiscard(policy);
 }
 
-async function handleExternalMessage(msg) {
+async function handleExternalMessage(msg, sender) {
+  if (!sender || sender.id !== BASELINE_EXT_ID) {
+    return fail("forbidden", "Unauthorized sender");
+  }
   if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
     return fail("bad_request", "Invalid request");
   }
   switch (msg.type) {
     case "powerState": {
-      const fresh = await probeHost();
+      const fresh = await probePowerStatus();
       return ok(fresh);
     }
     case "powerCompact": {
       return compactMemory();
+    }
+    case "powerPolicy": {
+      if (msg.config && typeof msg.config === "object") {
+        pushedBaselinePolicy = normalizeBaselinePolicy(msg.config);
+      }
+      return ok({
+        config: pushedBaselinePolicy
+          ? {
+              ...pushedBaselinePolicy,
+              allowlistHosts: pushedBaselinePolicy.allowlistHosts.slice(),
+            }
+          : null,
+      });
     }
     case "powerPressureDiscard": {
       const policy = normalizePressureConfig(msg.config);
@@ -522,7 +668,7 @@ async function loadPowerConfig() {
 
 async function init() {
   await loadPowerConfig();
-  await probeHost();
+  await probePowerStatus();
   try {
     if (browser.alarms && typeof browser.alarms.create === "function") {
       browser.alarms.create(POWER_ALARM, {
@@ -535,8 +681,8 @@ async function init() {
 }
 
 if (browser.runtime.onMessageExternal?.addListener) {
-  browser.runtime.onMessageExternal.addListener((msg) =>
-    handleExternalMessage(msg).catch(() =>
+  browser.runtime.onMessageExternal.addListener((msg, sender) =>
+    handleExternalMessage(msg, sender).catch(() =>
       fail("internal_error", "Power companion request failed")
     )
   );

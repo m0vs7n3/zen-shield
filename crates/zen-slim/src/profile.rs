@@ -376,7 +376,7 @@ fn known_extension_label(filename: &str) -> Option<&'static str> {
             Some("Port Authority (upgraded in zen-shield)")
         }
         "{a6c4a591-f1b2-4f03-b3ff-767e5bedf4e7}.xpi" => {
-            Some("User-Agent Switcher (upgraded in zen-shield)")
+            Some("User-Agent Switcher (legacy; unsupported, consider removing)")
         }
         _ => None,
     }
