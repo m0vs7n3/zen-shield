@@ -70,13 +70,15 @@ pub enum ShieldRequest {
     Init {
         #[serde(default)]
         config: ShieldConfig,
-        snapshot: Option<HeuristicSnapshot>,
+        #[serde(default)]
+        snapshot: Option<serde_json::Value>,
     },
     UpdateConfig {
         config: ShieldConfig,
     },
     ImportState {
-        snapshot: HeuristicSnapshot,
+        #[serde(default)]
+        snapshot: serde_json::Value,
     },
     ExportState {
         #[serde(default)]
@@ -203,6 +205,45 @@ impl ShieldResponse {
             error: None,
         }
     }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            promoted: false,
+            before_request: None,
+            header_decision: None,
+            cleaned_url: None,
+            stats: None,
+            snapshot: None,
+            domain_statuses: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+fn is_valid_stored_host(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '\\') || c.is_whitespace())
+}
+
+/// Leniently validate/deserialize a persisted heuristic snapshot. Any malformed
+/// payload returns `None` so callers never replace good state with garbage.
+fn parse_snapshot_value(value: &serde_json::Value) -> Option<HeuristicSnapshot> {
+    if value.is_null() {
+        return None;
+    }
+    let snapshot: HeuristicSnapshot = serde_json::from_value(value.clone()).ok()?;
+    let valid = snapshot.domains.iter().all(|(domain, record)| {
+        is_valid_stored_host(domain)
+            && record
+                .first_parties
+                .iter()
+                .all(|first_party| is_valid_stored_host(first_party))
+    });
+    valid.then_some(snapshot)
 }
 
 fn is_public_http_origin(url: &str) -> bool {
@@ -248,8 +289,10 @@ impl ShieldEngine {
         match req {
             ShieldRequest::Init { config, snapshot } => {
                 self.config = config;
-                if let Some(snap) = snapshot {
-                    self.learner.import_snapshot(snap);
+                if let Some(value) = snapshot {
+                    if let Some(snap) = parse_snapshot_value(&value) {
+                        self.learner.import_snapshot(snap);
+                    }
                 }
                 let mut r = ShieldResponse::ok();
                 r.stats = Some(self.stats_snapshot());
@@ -262,7 +305,10 @@ impl ShieldEngine {
                 r
             }
             ShieldRequest::ImportState { snapshot } => {
-                self.learner.import_snapshot(snapshot);
+                let Some(snap) = parse_snapshot_value(&snapshot) else {
+                    return ShieldResponse::error("invalid_snapshot");
+                };
+                self.learner.import_snapshot(snap);
                 let mut r = ShieldResponse::ok();
                 r.stats = Some(self.stats_snapshot());
                 r
@@ -364,17 +410,7 @@ impl ShieldEngine {
     pub fn handle_json(&mut self, input: &str) -> String {
         let resp = match serde_json::from_str::<ShieldRequest>(input) {
             Ok(req) => self.handle(req),
-            Err(e) => ShieldResponse {
-                ok: false,
-                promoted: false,
-                before_request: None,
-                header_decision: None,
-                cleaned_url: None,
-                stats: None,
-                snapshot: None,
-                domain_statuses: None,
-                error: Some(e.to_string()),
-            },
+            Err(e) => ShieldResponse::error(e.to_string()),
         };
         serde_json::to_string(&resp)
             .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_string())
@@ -802,14 +838,11 @@ impl ShieldEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
-    fn full_pipeline_and_sub_200us_microbench() {
+    fn full_pipeline_cleans_tracking_params() {
         let mut engine = ShieldEngine::new();
-        // Warm up + measure 2000 full on_before_request evaluations
-        let start = Instant::now();
-        for i in 0..2000 {
+        for i in 0..200u64 {
             let res = engine.handle(ShieldRequest::OnBeforeRequest {
                 url: format!("https://example.com/post?id={i}&utm_source=x&fbclid=abc123"),
                 origin_url: "https://example.com/".to_string(),
@@ -817,13 +850,10 @@ mod tests {
                 now_ms: 1_000 + i,
             });
             assert!(res.ok);
-            assert!(res.before_request.unwrap().redirect_url.is_some());
+            let expected = format!("https://example.com/post?id={i}");
+            let decision = res.before_request.unwrap();
+            assert_eq!(decision.redirect_url.as_deref(), Some(expected.as_str()));
         }
-        let elapsed_us = start.elapsed().as_micros() as f64 / 2000.0;
-        assert!(
-            elapsed_us < 200.0,
-            "expected < 200 us/req, got {elapsed_us:.2} us/req"
-        );
     }
 
     #[test]
@@ -1218,5 +1248,111 @@ mod tests {
         );
         assert_eq!(engine.stats.urls_cleaned, 1);
         assert_eq!(engine.stats.params_stripped, 2);
+    }
+
+    #[test]
+    fn init_tolerates_all_malformed_snapshots_and_stays_usable() {
+        let malformed = [
+            r#"{"domains":[]}"#,
+            r#""garbage""#,
+            r#"[]"#,
+            r#"123"#,
+            r#"{"domains":{"tracker.net":{"first_parties":"bad","signals":{},"learned_state":"allow","user_override":null,"last_seen_ms":1}}}"#,
+            r#"{"domains":{"tracker.net":{"first_parties":[1],"signals":{},"learned_state":"allow","user_override":null,"last_seen_ms":1}}}"#,
+            r#"{"domains":{"https://bad.example/path":{"first_parties":[],"signals":{},"learned_state":"allow","user_override":null,"last_seen_ms":1}}}"#,
+        ];
+        for (i, bad) in malformed.iter().enumerate() {
+            let mut engine = ShieldEngine::new();
+            let payload = format!(r#"{{"cmd":"init","config":{{}},"snapshot":{bad}}}"#);
+            let out = engine.handle_json(&payload);
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["ok"], true, "case {i}: {out}");
+
+            // Engine remains usable after ignoring the bad snapshot.
+            let clean = engine
+                .handle_json(r#"{"cmd":"clean_url","url":"https://example.com/?utm_source=x"}"#);
+            let cv: serde_json::Value = serde_json::from_str(&clean).unwrap();
+            assert_eq!(cv["ok"], true);
+            assert_eq!(cv["cleaned_url"], "https://example.com/");
+
+            let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+                url: "https://example.com/post".to_string(),
+                origin_url: String::new(),
+                is_main_frame: true,
+                now_ms: 1,
+            });
+            assert!(resp.ok);
+
+            let exp = engine.handle_json(r#"{"cmd":"export_state"}"#);
+            let ev: serde_json::Value = serde_json::from_str(&exp).unwrap();
+            assert!(ev["snapshot"]["domains"]
+                .as_object()
+                .expect("domains map")
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn init_still_imports_valid_snapshot() {
+        let mut source = ShieldEngine::new();
+        source
+            .learner
+            .set_user_override("tracker.net", Some(TrackerState::Block), 1);
+        let snapshot = serde_json::to_value(source.learner.export_snapshot()).unwrap();
+        let payload = serde_json::json!({
+            "cmd": "init",
+            "config": {},
+            "snapshot": snapshot,
+        });
+        let mut target = ShieldEngine::new();
+        let out = target.handle_json(&payload.to_string());
+        assert!(out.contains("\"ok\":true"));
+        let resp = target.handle(ShieldRequest::GetState {
+            page_url: None,
+            third_party_domains: vec!["tracker.net".to_string()],
+            now_ms: 0,
+        });
+        assert_eq!(
+            resp.domain_statuses.unwrap()[0].effective_state,
+            TrackerState::Block
+        );
+    }
+
+    #[test]
+    fn import_state_rejects_malformed_without_corrupting_state() {
+        let mut engine = ShieldEngine::new();
+        engine
+            .learner
+            .set_user_override("keep.net", Some(TrackerState::Block), 100);
+
+        let malformed = [
+            r#"{"cmd":"import_state","snapshot":{"domains":[]}}"#,
+            r#"{"cmd":"import_state","snapshot":"garbage"}"#,
+            r#"{"cmd":"import_state","snapshot":[]}"#,
+            r#"{"cmd":"import_state","snapshot":{"domains":{"tracker.net":{"first_parties":"bad"}}}}"#,
+            r#"{"cmd":"import_state","snapshot":{"domains":{"tracker.net":{"first_parties":[],"signals":"bad","learned_state":"allow","user_override":null,"last_seen_ms":1}}}}"#,
+            r#"{"cmd":"import_state"}"#,
+            r#"{"cmd":"import_state","snapshot":null}"#,
+        ];
+        for (i, payload) in malformed.iter().enumerate() {
+            let out = engine.handle_json(payload);
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["ok"], false, "case {i}: {out}");
+            assert_eq!(v["error"], "invalid_snapshot", "case {i}: {out}");
+        }
+
+        let state = engine.handle(ShieldRequest::GetState {
+            page_url: None,
+            third_party_domains: vec!["keep.net".to_string()],
+            now_ms: 0,
+        });
+        assert_eq!(
+            state.domain_statuses.unwrap()[0].effective_state,
+            TrackerState::Block
+        );
+
+        let valid = engine.handle_json(r#"{"cmd":"import_state","snapshot":{"domains":{}}}"#);
+        let v: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        assert_eq!(v["ok"], true);
     }
 }

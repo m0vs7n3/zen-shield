@@ -7,23 +7,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::etld::{etld_plus_one, extract_host};
 
-/// Path fragments that indicate auth, SSO, payment, or webhook flows.
-const BYPASS_PATH_FRAGMENTS: &[&str] = &[
-    "/oauth",
-    "/authorize",
-    "/callback",
-    "/sso",
-    "/saml",
-    "/oidc",
-    "/checkout",
-    "/payment",
-    "/stripe",
-    "/paypal",
-    "/webhook",
-    "/connect/token",
-    "/login/oauth",
-    "/signin-oidc",
+/// Path segments that indicate auth, SSO, payment, or webhook flows.
+/// Matched as whole segments so e.g. `/posts/authorized-dealers` is not bypassed.
+const BYPASS_PATH_SEGMENTS: &[&str] = &[
+    "oauth",
+    "oauth2",
+    "authorize",
+    "callback",
+    "sso",
+    "saml",
+    "oidc",
+    "checkout",
+    "payment",
+    "stripe",
+    "paypal",
+    "webhook",
+    "login",
+    "signin-oidc",
 ];
+
+/// Consecutive path-segment pairs that indicate protected flows.
+const BYPASS_PATH_PAIRS: &[(&str, &str)] = &[("connect", "token")];
 
 /// Query parameter keys that indicate signed URLs, OAuth, SSO, or CSRF-bound flows.
 const BYPASS_QUERY_KEYS: &[&str] = &[
@@ -137,12 +141,27 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn should_bypass(path: &str, query: &str) -> bool {
+fn path_has_bypass_segment(path: &str) -> bool {
     let path_lower = path.to_ascii_lowercase();
-    if BYPASS_PATH_FRAGMENTS
+    let segments: Vec<&str> = path_lower
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments
         .iter()
-        .any(|frag| path_lower.contains(frag))
+        .any(|segment| BYPASS_PATH_SEGMENTS.contains(segment))
     {
+        return true;
+    }
+    segments.windows(2).any(|window| {
+        BYPASS_PATH_PAIRS
+            .iter()
+            .any(|(first, second)| window[0] == *first && window[1] == *second)
+    })
+}
+
+fn should_bypass(path: &str, query: &str) -> bool {
+    if path_has_bypass_segment(path) {
         return true;
     }
     for pair in query.split('&') {
@@ -223,7 +242,8 @@ fn is_tracking_param(host: &str, key_lower: &str) -> bool {
     if is_amazon_host(host)
         && (matches!(
             key_lower,
-            "ref_"
+            "ref"
+                | "ref_"
                 | "qid"
                 | "sr"
                 | "crid"
@@ -236,7 +256,6 @@ fn is_tracking_param(host: &str, key_lower: &str) -> bool {
                 | "creativeasin"
                 | "dib"
                 | "dib_tag"
-                | "th"
         ) || key_lower.starts_with("pd_rd_")
             || key_lower.starts_with("pf_rd_"))
     {
@@ -260,7 +279,7 @@ fn is_tracking_param(host: &str, key_lower: &str) -> bool {
     if host_matches_domain(host, "substack.com") && matches!(key_lower, "r" | "triedredirect") {
         return true;
     }
-    if host_matches_domain(host, "open.spotify.com") && matches!(key_lower, "si" | "nd") {
+    if host_matches_domain(host, "spotify.com") && matches!(key_lower, "si" | "nd") {
         return true;
     }
     false
@@ -438,6 +457,46 @@ mod tests {
             tw.cleaned_url,
             "https://mobile.twitter.com/user/status/1?keep=1"
         );
+    }
+
+    #[test]
+    fn keeps_amazon_variant_params_and_filters_spotify_subdomains() {
+        let amz = clean_url("https://www.amazon.com/dp/B001?th=1&psc=1");
+        assert!(!amz.changed);
+        assert_eq!(amz.cleaned_url, "https://www.amazon.com/dp/B001?th=1&psc=1");
+
+        for host in ["spotify.com", "www.spotify.com", "open.spotify.com"] {
+            let url = format!("https://{host}/track/abc?si=secret&nd=1&keep=2");
+            let r = clean_url(&url);
+            assert!(r.changed, "expected spotify rule for {host}");
+            assert_eq!(r.cleaned_url, format!("https://{host}/track/abc?keep=2"));
+        }
+    }
+
+    #[test]
+    fn oauth_bypass_matches_whole_path_segments() {
+        let dealers = "https://shop.example/posts/authorized-dealers?utm_source=x&keep=1";
+        let r = clean_url(dealers);
+        assert!(!r.bypassed);
+        assert!(r.changed);
+        assert_eq!(
+            r.cleaned_url,
+            "https://shop.example/posts/authorized-dealers?keep=1"
+        );
+
+        for path in [
+            "/authorize",
+            "/oauth/token",
+            "/oauth2/authorize",
+            "/login",
+            "/connect/token",
+            "/signin-oidc/callback",
+        ] {
+            let url = format!("https://auth.example{path}?utm_source=keep");
+            let r = clean_url(&url);
+            assert!(r.bypassed, "expected oauth bypass for {path}");
+            assert!(!r.changed);
+        }
     }
 
     #[test]
