@@ -1,397 +1,547 @@
 "use strict";
 
-const HOST_NAME = "zen_slim_host";
-const ALARM_NAME = "zen-slim-tick";
+const CONFIG_KEY = "config";
+const CONFIG_SCHEMA = 2;
+const IDLE_ALARM = "zen-slim-idle-tick";
+const IDLE_PERIOD_MINUTES = 5;
+const POWER_EXT_ID = "zen-slim-power@neonbrowser.org";
+const POWER_TIMEOUT_MS = 400;
+const MIN_IDLE_MINUTES = 15;
+const MAX_IDLE_MINUTES = 720;
 
 const DEFAULT_CONFIG = {
+  schema: CONFIG_SCHEMA,
   enabled: true,
-  active_ws_idle_secs: 300,
-  hidden_ws_idle_secs: 120,
-  soft_minimize_mib: 900,
-  minimize_cooldown_secs: 60,
-  pss_ceiling_mib: 1200,
-  min_avail_ram_mib: 2048,
-  protect_pinned: true,
-  allowlist_hosts: [],
-  max_pressure_discards_per_tick: 4,
+  autoDiscardHidden: false,
+  idleHiddenMinutes: 60,
+  protectPinned: true,
+  protectAudible: true,
+  allowlistHosts: [],
 };
 
-const hasEngine = Boolean(
-  browser.zenSlimEngine &&
-    typeof browser.zenSlimEngine.getTabDetails === "function"
-);
+let config = { ...DEFAULT_CONFIG, allowlistHosts: [] };
+let powerStatus = {
+  available: false,
+  connected: false,
+  error: null,
+  memory: null,
+};
+let lastAction = null;
 
-let config = { ...DEFAULT_CONFIG };
-let port = null;
-let hostConnected = false;
-let lastMemory = null;
-let lastDecision = null;
-let lastTopTabs = [];
-let totalDiscarded = 0;
-let totalMinimized = 0;
-
-function formatBadgeMib(mib) {
-  if (typeof mib !== "number" || !Number.isFinite(mib)) return "";
-  if (mib >= 1000) return `${(mib / 1024).toFixed(1)}G`;
-  return `${Math.round(mib)}M`;
+function ok(data) {
+  return { ok: true, data };
 }
 
-async function updateBadge(tabs) {
-  if (lastMemory && typeof lastMemory.zen_pss_mib === "number") {
-    const text = formatBadgeMib(lastMemory.zen_pss_mib);
-    const over =
-      config.pss_ceiling_mib > 0 &&
-      lastMemory.zen_pss_mib > config.pss_ceiling_mib;
-    const soft =
-      !over &&
-      config.soft_minimize_mib > 0 &&
-      lastMemory.zen_pss_mib >= config.soft_minimize_mib;
-    await browser.browserAction.setBadgeText({ text });
-    await browser.browserAction.setBadgeBackgroundColor({
-      color: over ? "#dc2626" : soft ? "#d97706" : "#2563eb",
-    });
+function fail(code, message) {
+  return { ok: false, error: { code, message } };
+}
+
+function clampMinutes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_CONFIG.idleHiddenMinutes;
+  return Math.min(MAX_IDLE_MINUTES, Math.max(MIN_IDLE_MINUTES, Math.round(n)));
+}
+
+function normalizeHostEntry(entry) {
+  let s = String(entry || "").trim().toLowerCase();
+  if (!s) return null;
+  if (s.includes("://")) {
+    try {
+      s = new URL(s).hostname.toLowerCase();
+    } catch (_e) {
+      return null;
+    }
   } else {
-    const frozen = tabs.filter((t) => t.discarded).length;
-    await browser.browserAction.setBadgeText({
-      text: frozen > 0 ? String(frozen) : "",
-    });
-    await browser.browserAction.setBadgeBackgroundColor({ color: "#475569" });
+    s = s.split("/")[0];
+    if (s.startsWith("*.")) s = s.slice(2);
+    while (s.startsWith(".")) s = s.slice(1);
+    s = s.replace(/\.$/, "");
+    const colons = (s.match(/:/g) || []).length;
+    if (colons === 1) {
+      s = s.split(":")[0];
+    }
   }
+  if (!s || s.length > 253 || s.includes("..")) return null;
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(s)) return null;
+  return s;
 }
 
-function connectHost() {
-  if (port) return port;
+function sanitizeAllowlist(raw) {
+  let entries = [];
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (typeof raw === "string") {
+    entries = raw.split(/[\n,]/);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const host = normalizeHostEntry(entry);
+    if (host && !seen.has(host)) {
+      seen.add(host);
+      out.push(host);
+    }
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function normalizeConfig(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+
+  const enabled = typeof src.enabled === "boolean" ? src.enabled : true;
+  const autoDiscardHidden =
+    typeof src.autoDiscardHidden === "boolean" ? src.autoDiscardHidden : false;
+
+  let minutes = DEFAULT_CONFIG.idleHiddenMinutes;
+  if (src.idleHiddenMinutes !== undefined) {
+    minutes = clampMinutes(src.idleHiddenMinutes);
+  } else if (src.hidden_ws_idle_secs !== undefined) {
+    // Migrate the old schema-1 idle-seconds field.
+    minutes = clampMinutes(Number(src.hidden_ws_idle_secs) / 60);
+  }
+
+  const protectPinned =
+    typeof src.protectPinned === "boolean"
+      ? src.protectPinned
+      : typeof src.protect_pinned === "boolean"
+        ? src.protect_pinned
+        : true;
+  const protectAudible =
+    typeof src.protectAudible === "boolean" ? src.protectAudible : true;
+
+  let allowlistSource = [];
+  if (Array.isArray(src.allowlistHosts)) {
+    allowlistSource = src.allowlistHosts;
+  } else if (Array.isArray(src.allowlist_hosts)) {
+    allowlistSource = src.allowlist_hosts;
+  } else if (typeof src.allowlistHosts === "string") {
+    allowlistSource = src.allowlistHosts;
+  }
+
+  return {
+    schema: CONFIG_SCHEMA,
+    enabled,
+    autoDiscardHidden,
+    idleHiddenMinutes: minutes,
+    protectPinned,
+    protectAudible,
+    allowlistHosts: sanitizeAllowlist(allowlistSource),
+  };
+}
+
+function configSnapshot() {
+  return { ...config, allowlistHosts: config.allowlistHosts.slice() };
+}
+
+function isHttpUrl(url) {
+  const lower = String(url || "").toLowerCase();
+  return lower.startsWith("http://") || lower.startsWith("https://");
+}
+
+function hostOf(url) {
   try {
-    port = browser.runtime.connectNative(HOST_NAME);
-    hostConnected = true;
-    port.onMessage.addListener(handleHostMessage);
-    port.onDisconnect.addListener(() => {
-      port = null;
-      hostConnected = false;
-    });
-    port.postMessage({ cmd: "ping" });
-  } catch (_err) {
-    port = null;
-    hostConnected = false;
-  }
-  return port;
-}
-
-async function invokeMinimizeMemory() {
-  if (!hasEngine) return { ok: false, elapsed_ms: 0, dropped_preload: false };
-  try {
-    const res = await browser.zenSlimEngine.minimizeMemory();
-    totalMinimized += 1;
-    const p = connectHost();
-    if (p) {
-      p.postMessage({
-        cmd: "minimized",
-        elapsed_ms: Number(res?.elapsed_ms) || 0,
-        dropped_preload: Boolean(res?.dropped_preload),
-        now_ms: Date.now(),
-      });
-    }
-    return res;
-  } catch (_err) {
-    return { ok: false, elapsed_ms: 0, dropped_preload: false };
+    return new URL(url).hostname.toLowerCase();
+  } catch (_e) {
+    return "";
   }
 }
 
-async function handleHostMessage(msg) {
-  if (!msg || !msg.ok) return;
-  if (msg.memory) {
-    lastMemory = msg.memory;
-  }
-  if (msg.cmd === "evaluate" && msg.decision) {
-    lastDecision = msg.decision;
-    if (Array.isArray(msg.decision.top_tabs)) {
-      lastTopTabs = msg.decision.top_tabs;
-    }
-    const toDiscard =
-      config.enabled && Array.isArray(msg.decision.discard_tab_ids)
-        ? msg.decision.discard_tab_ids
-        : [];
-    if (toDiscard.length > 0) {
-      await discardTabs(toDiscard);
-    }
-    if (config.enabled && msg.decision.should_minimize && hasEngine) {
-      if (toDiscard.length > 0) {
-        // Give Gecko ~1.5s to exit discarded Web Content processes before compacting
-        setTimeout(() => {
-          invokeMinimizeMemory();
-        }, 1500);
-      } else {
-        await invokeMinimizeMemory();
-      }
-    }
-  }
-  const tabs = await browser.tabs.query({});
-  await updateBadge(tabs);
+function isAllowlisted(url, allowlist) {
+  if (!Array.isArray(allowlist) || allowlist.length === 0) return false;
+  const host = hostOf(url);
+  if (!host) return false;
+  return allowlist.some((entry) => host === entry || host.endsWith(`.${entry}`));
+}
+
+function isEligibleTab(tab, cfg) {
+  if (!tab || typeof tab.id !== "number") return false;
+  if (tab.active === true) return false;
+  if (tab.discarded === true) return false;
+  if (cfg.protectPinned && tab.pinned === true) return false;
+  if (cfg.protectAudible && tab.audible === true) return false;
+  if (!isHttpUrl(tab.url)) return false;
+  if (isAllowlisted(tab.url, cfg.allowlistHosts)) return false;
+  return true;
 }
 
 async function discardTabs(ids) {
-  const unique = [...new Set(ids)].filter((id) => typeof id === "number");
-  if (unique.length === 0) return 0;
-  try {
-    await browser.tabs.discard(unique);
-    totalDiscarded += unique.length;
-    return unique.length;
-  } catch (_err) {
-    let ok = 0;
-    for (const id of unique) {
-      try {
-        await browser.tabs.discard(id);
-        ok += 1;
-      } catch (_e) {
-        // Tab may have become active or closed concurrently
-      }
-    }
-    totalDiscarded += ok;
-    return ok;
+  const unique = [];
+  for (const id of ids) {
+    if (Number.isInteger(id) && !unique.includes(id)) unique.push(id);
   }
+  let freed = 0;
+  for (const id of unique) {
+    try {
+      await browser.tabs.discard(id);
+      freed += 1;
+    } catch (_e) {
+      // Tab may have become active or closed concurrently.
+    }
+  }
+  return freed;
 }
 
-async function getNativeMap() {
-  const map = new Map();
-  if (!hasEngine) return map;
-  try {
-    const details = await browser.zenSlimEngine.getTabDetails();
-    if (Array.isArray(details)) {
-      for (const item of details) {
-        if (item && typeof item.id === "number") {
-          map.set(item.id, item);
-        }
-      }
-    }
-  } catch (_err) {
-    // Gracefully fall back to standard WebExtension metadata
+function validatePowerMemory(mem) {
+  if (!mem || typeof mem !== "object") return null;
+  const pss = mem.browserPssMib;
+  const avail = mem.availMib;
+  const total = mem.totalMib;
+  const processes = mem.processes;
+  if (
+    typeof pss !== "number" ||
+    !Number.isFinite(pss) ||
+    pss < 0 ||
+    typeof avail !== "number" ||
+    !Number.isFinite(avail) ||
+    avail < 0 ||
+    typeof total !== "number" ||
+    !Number.isFinite(total) ||
+    total < 0 ||
+    typeof processes !== "number" ||
+    !Number.isInteger(processes) ||
+    processes < 0
+  ) {
+    return null;
   }
-  return map;
+  return {
+    browserPssMib: pss,
+    availMib: avail,
+    totalMib: total,
+    processes,
+  };
 }
 
-function mergeTabs(tabs, nativeMap) {
-  return tabs.map((t) => {
-    const nat = nativeMap.get(t.id);
-    const inActiveWs = nat ? nat.in_active_workspace : !t.hidden;
-    return {
-      id: t.id,
-      window_id: t.windowId || 0,
-      active: Boolean(t.active),
-      pinned: Boolean(t.pinned),
-      audible: Boolean(t.audible),
-      hidden: Boolean(t.hidden || !inActiveWs),
-      discarded: Boolean(t.discarded || nat?.is_discarded),
-      last_accessed_ms: Math.max(0, Math.floor(t.lastAccessed || 0)),
-      url: String(t.url || ""),
-      title: String(t.title || nat?.title || ""),
-      workspace_id: String(nat?.workspace_id || ""),
-      os_pids: Array.isArray(nat?.os_pids) ? nat.os_pids : [],
-      is_split: Boolean(nat?.is_split),
-      is_essential: Boolean(nat?.is_essential),
-      is_glance: Boolean(nat?.is_glance),
-      is_empty_tab: Boolean(nat?.is_empty_tab),
-      is_pip: Boolean(nat?.is_pip),
-      has_webrtc: Boolean(nat?.has_webrtc),
-      has_before_unload: Boolean(nat?.has_before_unload),
-    };
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("timeout"));
+    }, ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
   });
 }
 
-function jsFallbackEvaluate(tabs) {
-  const now = Date.now();
-  const ids = [];
-  for (const t of tabs) {
-    if (t.active || t.audible || t.discarded) continue;
-    if (
-      t.is_split ||
-      t.is_glance ||
-      t.is_empty_tab ||
-      t.is_pip ||
-      t.has_webrtc ||
-      t.has_before_unload
-    ) {
-      continue;
-    }
-    if (config.protect_pinned && (t.pinned || t.is_essential)) continue;
-    const url = (t.url || "").toLowerCase();
-    if (
-      !url ||
-      url.startsWith("about:") ||
-      url.startsWith("moz-extension:") ||
-      url.startsWith("chrome:")
-    ) {
-      continue;
-    }
-    const idleSecs = (now - (t.last_accessed_ms || now)) / 1000;
-    const threshold = t.hidden
-      ? config.hidden_ws_idle_secs
-      : config.active_ws_idle_secs;
-    if (idleSecs >= threshold) {
-      ids.push(t.id);
-    }
+async function powerCall(message) {
+  if (
+    !browser.runtime ||
+    typeof browser.runtime.sendMessage !== "function"
+  ) {
+    return null;
   }
-  return ids;
+  try {
+    const resp = await withTimeout(
+      browser.runtime.sendMessage(POWER_EXT_ID, message),
+      POWER_TIMEOUT_MS
+    );
+    if (!resp || typeof resp !== "object" || resp.ok !== true) {
+      return null;
+    }
+    return resp;
+  } catch (_e) {
+    return null;
+  }
 }
 
-async function runTick() {
-  const tabs = await browser.tabs.query({});
-  const nativeMap = await getNativeMap();
-  const merged = mergeTabs(tabs, nativeMap);
-
-  if (!config.enabled) {
-    if (connectHost()) {
-      port.postMessage({ cmd: "stats" });
-    }
-    await updateBadge(tabs);
-    return;
+async function probePower() {
+  const resp = await powerCall({ type: "powerState" });
+  if (!resp || !resp.data || typeof resp.data !== "object") {
+    powerStatus = {
+      available: false,
+      connected: false,
+      error: null,
+      memory: null,
+    };
+    return powerStatus;
   }
+  const data = resp.data;
+  const memory = validatePowerMemory(data.memory);
+  const connected = data.connected === true && memory !== null;
+  const error =
+    connected
+      ? null
+      : typeof data.error === "string" && data.error
+        ? data.error
+        : "Engine offline";
+  powerStatus = {
+    available: true,
+    connected,
+    error,
+    memory: connected ? memory : null,
+  };
+  return powerStatus;
+}
 
-  const p = connectHost();
-  if (p) {
-    try {
-      p.postMessage({
-        cmd: "evaluate",
-        tabs: merged,
-        config: {
-          active_ws_idle_secs: Number(config.active_ws_idle_secs) || 300,
-          hidden_ws_idle_secs: Number(config.hidden_ws_idle_secs) || 120,
-          soft_minimize_mib: Number(config.soft_minimize_mib) || 0,
-          minimize_cooldown_secs: Number(config.minimize_cooldown_secs) || 60,
-          pss_ceiling_mib: Number(config.pss_ceiling_mib) || 0,
-          min_avail_ram_mib: Number(config.min_avail_ram_mib) || 0,
-          protect_pinned: Boolean(config.protect_pinned),
-          allowlist_hosts: Array.isArray(config.allowlist_hosts)
-            ? config.allowlist_hosts
-            : [],
-          max_pressure_discards_per_tick:
-            Number(config.max_pressure_discards_per_tick) || 4,
-        },
-        now_ms: Date.now(),
+function powerPublic() {
+  return {
+    available: powerStatus.available,
+    connected: powerStatus.connected,
+    error: powerStatus.connected ? null : powerStatus.error,
+    memory: powerStatus.connected ? { ...powerStatus.memory } : null,
+  };
+}
+
+async function updateBadge() {
+  let tabs = [];
+  try {
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    tabs = [];
+  }
+  const list = Array.isArray(tabs) ? tabs : [];
+  const sleeping = list.filter((t) => t && t.discarded === true).length;
+  try {
+    await browser.browserAction.setBadgeText({
+      text: sleeping > 0 ? String(sleeping) : "",
+    });
+    if (
+      browser.browserAction.setBadgeBackgroundColor &&
+      typeof browser.browserAction.setBadgeBackgroundColor === "function"
+    ) {
+      await browser.browserAction.setBadgeBackgroundColor({ color: "#047857" });
+    }
+  } catch (_e) {
+    // Badge API is best-effort.
+  }
+}
+
+async function buildState() {
+  let tabs = [];
+  try {
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    tabs = [];
+  }
+  const list = Array.isArray(tabs) ? tabs : [];
+  const total = list.length;
+  const sleeping = list.filter((t) => t && t.discarded === true).length;
+  const eligible = list.filter((t) => isEligibleTab(t, config)).length;
+  const mode = powerStatus.available ? "power" : "basic";
+  return {
+    mode,
+    config: configSnapshot(),
+    tabs: { total, sleeping, eligible },
+    power: powerPublic(),
+    lastAction: lastAction ? { ...lastAction } : null,
+  };
+}
+
+async function syncAlarm() {
+  try {
+    if (config.enabled && config.autoDiscardHidden) {
+      await browser.alarms.create(IDLE_ALARM, {
+        periodInMinutes: IDLE_PERIOD_MINUTES,
       });
-      return;
-    } catch (_err) {
-      port = null;
-      hostConnected = false;
+    } else {
+      await browser.alarms.clear(IDLE_ALARM);
     }
+  } catch (_e) {
+    // Alarms are best-effort.
   }
-
-  const victims = jsFallbackEvaluate(merged);
-  if (victims.length > 0) {
-    await discardTabs(victims);
-  }
-  await updateBadge(await browser.tabs.query({}));
 }
 
-async function freezeNow(onlyHidden) {
-  const tabs = await browser.tabs.query({});
-  const nativeMap = await getNativeMap();
-  const merged = mergeTabs(tabs, nativeMap);
-  const victims = merged
-    .filter((t) => {
-      if (t.active || t.audible || t.discarded) return false;
-      if (
-        t.is_split ||
-        t.is_glance ||
-        t.is_empty_tab ||
-        t.is_pip ||
-        t.has_webrtc ||
-        t.has_before_unload
-      ) {
-        return false;
-      }
-      if (config.protect_pinned && (t.pinned || t.is_essential)) return false;
-      if (onlyHidden && !t.hidden) return false;
-      const url = (t.url || "").toLowerCase();
-      return (
-        url &&
-        !url.startsWith("about:") &&
-        !url.startsWith("moz-extension:") &&
-        !url.startsWith("chrome:")
-      );
-    })
-    .map((t) => t.id);
-
-  const count = await discardTabs(victims);
-  if (hasEngine) {
-    setTimeout(() => {
-      invokeMinimizeMemory();
-    }, 1000);
-  } else if (connectHost()) {
-    port.postMessage({ cmd: "stats" });
+async function runIdleTick() {
+  if (!(config.enabled && config.autoDiscardHidden)) {
+    return 0;
   }
-  await updateBadge(await browser.tabs.query({}));
-  return count;
+  let tabs = [];
+  try {
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    return 0;
+  }
+  const now = Date.now();
+  const thresholdMs = config.idleHiddenMinutes * 60000;
+  const ids = [];
+  for (const tab of Array.isArray(tabs) ? tabs : []) {
+    if (!isEligibleTab(tab, config)) continue;
+    const lastAccessed = Number(tab.lastAccessed);
+    if (!Number.isFinite(lastAccessed) || lastAccessed <= 0) continue;
+    if (now - lastAccessed >= thresholdMs) {
+      ids.push(tab.id);
+    }
+  }
+  const freed = await discardTabs(ids);
+  if (freed > 0) {
+    lastAction = { kind: "idle", freed, at: now };
+  }
+  await updateBadge();
+  return freed;
+}
+
+async function freezeTabs(onlyHidden) {
+  let tabs = [];
+  try {
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    return fail("tabs_unavailable", "Could not read open tabs");
+  }
+  const ids = [];
+  for (const tab of Array.isArray(tabs) ? tabs : []) {
+    if (!isEligibleTab(tab, config)) continue;
+    if (onlyHidden && tab.hidden !== true) continue;
+    ids.push(tab.id);
+  }
+  const freed = await discardTabs(ids);
+  lastAction = {
+    kind: onlyHidden ? "freezeHidden" : "freezeOther",
+    freed,
+    at: Date.now(),
+  };
+  await updateBadge();
+  return ok({ freed, mode: powerStatus.available ? "power" : "basic" });
+}
+
+async function compactAction() {
+  const status = await probePower();
+  if (!status.available) {
+    return fail("power_unavailable", "Power companion is not installed");
+  }
+  if (!status.connected) {
+    return fail("power_unavailable", "Native memory engine is offline");
+  }
+  const resp = await powerCall({ type: "powerCompact" });
+  if (
+    !resp ||
+    !resp.data ||
+    typeof resp.data.freed !== "number" ||
+    !Number.isFinite(resp.data.freed)
+  ) {
+    return fail("power_unavailable", "Native memory engine did not respond");
+  }
+  const freed = resp.data.freed;
+  lastAction = { kind: "compact", freed, at: Date.now() };
+  return ok({ freed, mode: "power" });
+}
+
+async function updateConfig(patch) {
+  const merged =
+    patch && typeof patch === "object" ? { ...config, ...patch } : config;
+  config = normalizeConfig(merged);
+  try {
+    await browser.storage.local.set({ [CONFIG_KEY]: configSnapshot() });
+  } catch (_e) {
+    // Keep in-memory config even if storage fails.
+  }
+  await syncAlarm();
+  await updateBadge();
+  return ok({ config: configSnapshot() });
 }
 
 async function loadConfig() {
-  const stored = await browser.storage.local.get("config");
-  if (stored && stored.config) {
-    config = { ...DEFAULT_CONFIG, ...stored.config };
+  try {
+    const stored = await browser.storage.local.get(CONFIG_KEY);
+    const raw = stored ? stored[CONFIG_KEY] : undefined;
+    const normalized = normalizeConfig(raw);
+    config = normalized;
+    if (raw !== undefined && JSON.stringify(raw) !== JSON.stringify(normalized)) {
+      await browser.storage.local.set({ [CONFIG_KEY]: configSnapshot() });
+    }
+  } catch (_e) {
+    config = normalizeConfig({});
   }
 }
 
-browser.runtime.onMessage.addListener((msg) => {
-  if (!msg || !msg.type) return undefined;
-  if (msg.type === "getState") {
-    if (!lastMemory) {
-      const p = connectHost();
-      if (p) {
-        try {
-          p.postMessage({ cmd: "stats" });
-        } catch (_e) {}
-      }
+async function handleMessage(msg) {
+  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
+    return fail("bad_request", "Invalid request");
+  }
+  switch (msg.type) {
+    case "getState": {
+      await probePower();
+      return ok(await buildState());
     }
-    return browser.tabs.query({}).then((tabs) => {
-      const live = tabs.filter((t) => !t.discarded).length;
-      const frozen = tabs.filter((t) => t.discarded).length;
-      const hiddenLive = tabs.filter((t) => t.hidden && !t.discarded).length;
-      return {
-        config,
-        hostConnected,
-        hasEngine,
-        memory: lastMemory,
-        decision: lastDecision,
-        topTabs: lastTopTabs,
-        totalDiscarded,
-        totalMinimized,
-        counts: { total: tabs.length, live, frozen, hiddenLive },
-      };
-    });
+    case "updateConfig": {
+      return updateConfig(msg.patch);
+    }
+    case "action": {
+      if (msg.action === "freezeHidden") {
+        return freezeTabs(true);
+      }
+      if (msg.action === "freezeOther") {
+        return freezeTabs(false);
+      }
+      if (msg.action === "compact") {
+        return compactAction();
+      }
+      return fail("unknown_action", "Unknown action");
+    }
+    case "retry": {
+      await probePower();
+      return ok(await buildState());
+    }
+    default:
+      return fail("unknown_message", "Unknown message type");
   }
-  if (msg.type === "updateConfig") {
-    config = { ...config, ...(msg.patch || {}) };
-    return browser.storage.local.set({ config }).then(() => {
-      runTick();
-      return { ok: true, config };
-    });
-  }
-  if (msg.type === "compactNow") {
-    return invokeMinimizeMemory().then((res) => ({ ok: Boolean(res?.ok), res }));
-  }
-  if (msg.type === "freezeHidden") {
-    return freezeNow(true).then((count) => ({ ok: true, count }));
-  }
-  if (msg.type === "freezeAll") {
-    return freezeNow(false).then((count) => ({ ok: true, count }));
-  }
-  if (msg.type === "runTick") {
-    return runTick().then(() => ({ ok: true }));
-  }
-  return undefined;
-});
+}
 
-browser.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) {
-    runTick();
-  }
-});
+async function init() {
+  await loadConfig();
+  await syncAlarm();
+  await probePower();
+  await updateBadge();
+}
 
-browser.tabs.onActivated.addListener(() => {
-  runTick();
-});
+browser.runtime.onMessage.addListener((msg) =>
+  handleMessage(msg).catch(() => fail("internal_error", "Request failed"))
+);
 
-loadConfig().then(() => {
-  connectHost();
-  browser.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
-  setTimeout(runTick, 5000);
+if (browser.alarms?.onAlarm?.addListener) {
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === IDLE_ALARM) {
+      runIdleTick().catch(() => {
+        // Ignore tick failures; state is refreshed on next alarm or popup open.
+      });
+    }
+  });
+}
+
+function scheduleBadgeRefresh() {
+  updateBadge().catch(() => {
+    // Best-effort.
+  });
+}
+
+if (browser.tabs?.onActivated?.addListener) {
+  browser.tabs.onActivated.addListener(scheduleBadgeRefresh);
+}
+if (browser.tabs?.onCreated?.addListener) {
+  browser.tabs.onCreated.addListener(scheduleBadgeRefresh);
+}
+if (browser.tabs?.onRemoved?.addListener) {
+  browser.tabs.onRemoved.addListener(scheduleBadgeRefresh);
+}
+if (browser.tabs?.onUpdated?.addListener) {
+  browser.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (
+      changeInfo &&
+      (changeInfo.discarded !== undefined || changeInfo.status === "complete")
+    ) {
+      scheduleBadgeRefresh();
+    }
+  });
+}
+
+init().catch(() => {
+  powerStatus = {
+    available: false,
+    connected: false,
+    error: null,
+    memory: null,
+  };
 });

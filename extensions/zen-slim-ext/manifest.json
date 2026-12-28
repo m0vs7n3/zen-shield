@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "zen-slim Tab Unloader",
-  "version": "0.2.0",
-  "description": "Zero-sacrifice Gecko memory compactor and surgical workspace-aware tab unloader backed by zen-slim Rust.",
+  "version": "0.3.0",
+  "description": "Lightweight tab sleeping for Zen Browser (basic mode). Optional zen-slim Power Companion adds native memory telemetry and compaction.",
   "browser_specific_settings": {
     "gecko": {
       "id": "zen-slim@neonbrowser.org",
@@ -12,19 +12,8 @@
   "permissions": [
     "tabs",
     "alarms",
-    "storage",
-    "nativeMessaging"
+    "storage"
   ],
-  "experiment_apis": {
-    "zenSlimEngine": {
-      "schema": "experiment-apis/zenSlimEngine.json",
-      "parent": {
-        "scopes": ["addon_parent"],
-        "script": "experiment-apis/zenSlimEngine.js",
-        "paths": [["zenSlimEngine"]]
-      }
-    }
-  },
   "icons": {
     "48": "icon.svg",
     "96": "icon.svg"

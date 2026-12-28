@@ -2,101 +2,133 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>zen-slim</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="shell">
-    <header>
-      <div class="brand">
-        <img src="icon.svg" alt="" class="logo" width="24" height="24" />
-        <div class="brand-text">
-          <h1>zen-slim</h1>
-          <span id="host-status" class="pill"><i class="dot"></i><span>connecting...</span></span>
-        </div>
+    <header class="header">
+      <img src="icon.svg" alt="" class="logo" width="24" height="24" />
+      <h1>zen-slim</h1>
+      <div id="mode-pill" class="pill" role="status">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="mode-text">Checking engine…</span>
       </div>
-      <label class="switch" title="Enable automatic memory supervision">
-        <input id="enabled" type="checkbox" class="toggle" checked />
-        <span class="track" aria-hidden="true"></span>
-        <span class="switch-label">Auto</span>
-      </label>
     </header>
 
-    <section class="metrics-card">
-      <div class="metrics">
-        <div class="metric">
-          <span class="label">Zen PSS</span>
-          <strong id="pss">—</strong>
-        </div>
-        <div class="metric">
-          <span class="label">Procs</span>
-          <strong id="procs">—</strong>
-        </div>
-        <div class="metric">
-          <span class="label">Live / Frozen</span>
-          <strong id="tabs">—</strong>
-        </div>
+    <div id="error-banner" class="banner" role="alert" hidden>
+      <span id="error-text">Couldn't reach zen-slim background.</span>
+      <button id="retry-btn" type="button" class="secondary small">Retry</button>
+    </div>
+
+    <section class="stats" aria-label="Tab counts">
+      <div class="tile">
+        <span class="tile-label">Active tabs</span>
+        <strong id="stat-active" class="tile-value">—</strong>
       </div>
-      <div class="gauge-wrap">
-        <div class="gauge-track">
-          <div id="gauge-fill" class="gauge-fill" style="width: 0%"></div>
-          <div id="gauge-soft" class="gauge-marker" hidden></div>
+      <div class="tile">
+        <span class="tile-label">Sleeping</span>
+        <strong id="stat-sleeping" class="tile-value">—</strong>
+      </div>
+      <div class="tile">
+        <span class="tile-label">Eligible</span>
+        <strong id="stat-eligible" class="tile-value">—</strong>
+      </div>
+    </section>
+
+    <section class="actions" aria-label="Actions">
+      <div class="action-grid">
+        <button id="freeze-hidden" type="button" class="primary">Freeze hidden tabs</button>
+        <button id="freeze-other" type="button" class="secondary">Freeze other tabs</button>
+      </div>
+      <div id="compact-row" class="compact-row" hidden>
+        <button id="compact" type="button" class="accent">Compact memory</button>
+        <span id="compact-reason" class="reason" hidden></span>
+      </div>
+    </section>
+
+    <section id="power-section" class="card power-card" aria-label="Browser memory" hidden>
+      <div id="power-offline" class="power-offline" hidden>
+        <span class="offline-state">
+          <span class="offline-dot" aria-hidden="true"></span>
+          <span id="power-offline-text">Engine offline</span>
+        </span>
+        <button id="power-retry" type="button" class="secondary small">Retry</button>
+      </div>
+      <div id="power-live">
+        <div class="stats power-stats">
+          <div class="tile">
+            <span class="tile-label">Browser memory</span>
+            <strong id="power-pss" class="tile-value">—</strong>
+          </div>
+          <div class="tile">
+            <span class="tile-label">Available RAM</span>
+            <strong id="power-avail" class="tile-value">—</strong>
+          </div>
+          <div class="tile">
+            <span class="tile-label">Processes</span>
+            <strong id="power-procs" class="tile-value">—</strong>
+          </div>
         </div>
-        <div class="gauge-caption">
-          <span id="gauge-state">Measuring memory headroom...</span>
-          <span id="gauge-target">—</span>
+        <div class="gauge-block">
+          <div id="power-gauge" class="gauge-track" role="progressbar" aria-label="Available RAM" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="power-gauge-fill" class="gauge-fill"></div>
+          </div>
+          <div id="power-gauge-text" class="gauge-caption">—</div>
         </div>
       </div>
     </section>
 
-    <section class="actions">
-      <button id="compact-now" type="button" class="accent">Compact RAM (Zero-Loss)</button>
-      <div class="action-row">
-        <button id="freeze-hidden" type="button" class="primary">Freeze Hidden</button>
-        <button id="freeze-all" type="button" class="secondary">Freeze Background</button>
-      </div>
-    </section>
-
-    <section id="top-tabs-section" class="card top-tabs" hidden>
-      <div class="card-head">
-        <span class="section-title">Heaviest Live Tabs (Linux PSS)</span>
-        <span id="top-count" class="count-badge">0</span>
-      </div>
-      <ul id="top-tabs-list"></ul>
-    </section>
-
-    <details class="card settings-panel">
+    <details class="card settings-panel" open>
       <summary>
-        <span>Thresholds &amp; Idle Policy</span>
+        <span>Settings</span>
         <span class="chev" aria-hidden="true">▾</span>
       </summary>
       <div class="settings-body">
-        <label>
-          <span>Zero-loss compact (MiB)</span>
-          <input id="soft-minimize" type="number" min="0" step="100" />
+        <div class="toggle-row">
+          <div class="sleep-label">
+            <label class="toggle-text" for="auto-discard">Sleep hidden tabs after</label>
+            <span class="number-wrap">
+              <input id="idle-minutes" type="number" min="15" max="720" step="5" inputmode="numeric" aria-label="Idle minutes" />
+              <span class="unit">min</span>
+            </span>
+          </div>
+          <label class="switch">
+            <input id="auto-discard" type="checkbox" class="toggle" aria-label="Sleep hidden tabs after idle time" />
+            <span class="track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <label class="toggle-row" for="protect-pinned">
+          <span class="toggle-text">Protect pinned tabs</span>
+          <span class="switch">
+            <input id="protect-pinned" type="checkbox" class="toggle" />
+            <span class="track" aria-hidden="true"></span>
+          </span>
         </label>
-        <label>
-          <span>Hard ceiling discard (MiB)</span>
-          <input id="pss-ceiling" type="number" min="0" step="100" />
+
+        <label class="toggle-row" for="protect-audible">
+          <span class="toggle-text">Protect audible tabs</span>
+          <span class="switch">
+            <input id="protect-audible" type="checkbox" class="toggle" />
+            <span class="track" aria-hidden="true"></span>
+          </span>
         </label>
-        <label>
-          <span>Active workspace idle (s)</span>
-          <input id="active-idle" type="number" min="10" step="10" />
-        </label>
-        <label>
-          <span>Hidden workspace idle (s)</span>
-          <input id="hidden-idle" type="number" min="10" step="10" />
-        </label>
-        <label class="toggle-row">
-          <span class="toggle-text">Protect pinned &amp; essential tabs</span>
-          <input id="protect-pinned" type="checkbox" class="toggle" />
-          <span class="track" aria-hidden="true"></span>
-        </label>
-        <button id="save" type="button" class="secondary">Save &amp; Run Check</button>
+
+        <div class="field">
+          <label class="field-label" for="allowlist">Always keep awake (one host per line)</label>
+          <textarea id="allowlist" rows="3" spellcheck="false" autocomplete="off" placeholder="example.com&#10;mail.example.org"></textarea>
+        </div>
+
+        <div class="save-row">
+          <span id="dirty-hint" class="hint" hidden>Unsaved changes</span>
+          <button id="save" type="button" class="secondary">Save settings</button>
+        </div>
       </div>
     </details>
 
-    <footer id="footer">—</footer>
+    <footer id="footer" class="footer" role="status" aria-live="polite">Checking engine…</footer>
   </div>
   <script src="popup.js"></script>
 </body>
