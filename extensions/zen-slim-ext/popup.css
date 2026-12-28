@@ -185,16 +185,6 @@ h1 {
   gap: 8px;
 }
 
-.compact-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.compact-row[hidden] {
-  display: none;
-}
-
 button {
   min-height: 34px;
   width: 100%;
@@ -209,8 +199,7 @@ button {
   cursor: pointer;
 }
 
-button.primary,
-button.accent {
+button.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
@@ -246,98 +235,11 @@ summary:focus-visible,
   outline-offset: 2px;
 }
 
-.reason {
-  font-size: var(--font-11);
-  color: var(--muted);
-}
-
-.reason[hidden] {
-  display: none;
-}
-
 .card {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface);
   padding: 12px;
-}
-
-.power-card[hidden] {
-  display: none;
-}
-
-.power-stats .tile {
-  background: var(--surface-2);
-  padding: 8px;
-}
-
-.gauge-block {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.gauge-track {
-  height: 8px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  overflow: hidden;
-}
-
-.gauge-fill {
-  height: 100%;
-  width: 0;
-  border-radius: var(--radius-pill);
-  background: var(--success);
-  transition: width 180ms ease;
-}
-
-.gauge-fill.warn {
-  background: var(--warn);
-}
-
-.gauge-fill.danger {
-  background: var(--danger);
-}
-
-.gauge-caption {
-  font-size: var(--font-11);
-  color: var(--muted);
-}
-
-.power-offline {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 34px;
-  font-size: var(--font-13);
-  font-weight: 600;
-  color: var(--muted);
-}
-
-.offline-state {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.power-offline[hidden] {
-  display: none;
-}
-
-.offline-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-pill);
-  background: var(--warn);
-}
-
-#power-live[hidden] {
-  display: none;
 }
 
 .settings-panel summary {

@@ -3,29 +3,29 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>zen-slim</title>
+  <title>Zen Slim</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="shell">
     <header class="header">
       <img src="icon.svg" alt="" class="logo" width="24" height="24" />
-      <h1>zen-slim</h1>
+      <h1>Zen Slim</h1>
       <div id="mode-pill" class="pill" role="status">
         <span class="dot" aria-hidden="true"></span>
-        <span id="mode-text">Checking engine…</span>
+        <span id="mode-text">Sleeping tabs</span>
       </div>
     </header>
 
     <div id="error-banner" class="banner" role="alert" hidden>
-      <span id="error-text">Couldn't reach zen-slim background.</span>
+      <span id="error-text">Couldn't reach Zen Slim background.</span>
       <button id="retry-btn" type="button" class="secondary small">Retry</button>
     </div>
 
     <section class="stats" aria-label="Tab counts">
       <div class="tile">
-        <span class="tile-label">Active tabs</span>
-        <strong id="stat-active" class="tile-value">—</strong>
+        <span class="tile-label">Total</span>
+        <strong id="stat-total" class="tile-value">—</strong>
       </div>
       <div class="tile">
         <span class="tile-label">Sleeping</span>
@@ -41,42 +41,6 @@
       <div class="action-grid">
         <button id="freeze-hidden" type="button" class="primary">Freeze background tabs</button>
       </div>
-      <div id="compact-row" class="compact-row" hidden>
-        <button id="compact" type="button" class="accent">Compact memory</button>
-        <span id="compact-reason" class="reason" hidden></span>
-      </div>
-    </section>
-
-    <section id="power-section" class="card power-card" aria-label="Browser memory" hidden>
-      <div id="power-offline" class="power-offline" hidden>
-        <span class="offline-state">
-          <span class="offline-dot" aria-hidden="true"></span>
-          <span id="power-offline-text">Engine offline</span>
-        </span>
-        <button id="power-retry" type="button" class="secondary small">Retry</button>
-      </div>
-      <div id="power-live">
-        <div class="stats power-stats">
-          <div class="tile">
-            <span class="tile-label">Browser memory</span>
-            <strong id="power-pss" class="tile-value">—</strong>
-          </div>
-          <div class="tile">
-            <span class="tile-label">Available RAM</span>
-            <strong id="power-avail" class="tile-value">—</strong>
-          </div>
-          <div class="tile">
-            <span class="tile-label">Processes</span>
-            <strong id="power-procs" class="tile-value">—</strong>
-          </div>
-        </div>
-        <div class="gauge-block">
-          <div id="power-gauge" class="gauge-track" role="progressbar" aria-label="Available RAM" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="power-gauge-fill" class="gauge-fill"></div>
-          </div>
-          <div id="power-gauge-text" class="gauge-caption">—</div>
-        </div>
-      </div>
     </section>
 
     <details class="card settings-panel" open>
@@ -85,16 +49,24 @@
         <span class="chev" aria-hidden="true">▾</span>
       </summary>
       <div class="settings-body">
+        <label class="toggle-row" for="enabled">
+          <span class="toggle-text">Enable tab sleeping</span>
+          <span class="switch">
+            <input id="enabled" type="checkbox" class="toggle" />
+            <span class="track" aria-hidden="true"></span>
+          </span>
+        </label>
+
         <div class="toggle-row">
           <div class="sleep-label">
-            <label class="toggle-text" for="auto-discard">Sleep hidden tabs after</label>
+            <label class="toggle-text" for="auto-discard">Sleep background tabs after</label>
             <span class="number-wrap">
               <input id="idle-minutes" type="number" min="15" max="720" step="5" inputmode="numeric" aria-label="Idle minutes" />
               <span class="unit">min</span>
             </span>
           </div>
           <label class="switch">
-            <input id="auto-discard" type="checkbox" class="toggle" aria-label="Sleep hidden tabs after idle time" />
+            <input id="auto-discard" type="checkbox" class="toggle" aria-label="Sleep background tabs after idle time" />
             <span class="track" aria-hidden="true"></span>
           </label>
         </div>
@@ -127,7 +99,7 @@
       </div>
     </details>
 
-    <footer id="footer" class="footer" role="status" aria-live="polite">Checking engine…</footer>
+    <footer id="footer" class="footer" role="status" aria-live="polite">Loading…</footer>
   </div>
   <script src="popup.js"></script>
 </body>

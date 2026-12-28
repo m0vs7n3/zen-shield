@@ -1,19 +1,16 @@
 "use strict";
 
 const CONFIG_KEY = "config";
-const CONFIG_SCHEMA = 2;
+const CONFIG_SCHEMA = 3;
 const IDLE_ALARM = "zen-slim-idle-tick";
 const IDLE_PERIOD_MINUTES = 5;
-const POWER_EXT_ID = "zen-slim-power@neonbrowser.org";
-const POWER_TIMEOUT_MS = 400;
-const POWER_COMPACT_TIMEOUT_MS = 15000;
 const MIN_IDLE_MINUTES = 15;
 const MAX_IDLE_MINUTES = 720;
 
 const DEFAULT_CONFIG = {
   schema: CONFIG_SCHEMA,
   enabled: true,
-  autoDiscardHidden: false,
+  autoDiscardHidden: true,
   idleHiddenMinutes: 60,
   protectPinned: true,
   protectAudible: true,
@@ -21,14 +18,7 @@ const DEFAULT_CONFIG = {
 };
 
 let config = { ...DEFAULT_CONFIG, allowlistHosts: [] };
-let powerStatus = {
-  available: false,
-  connected: false,
-  error: null,
-  memory: null,
-};
 let lastAction = null;
-let compactInFlight = false;
 
 function ok(data) {
   return { ok: true, data };
@@ -95,7 +85,7 @@ function normalizeConfig(raw) {
 
   const enabled = typeof src.enabled === "boolean" ? src.enabled : true;
   const autoDiscardHidden =
-    typeof src.autoDiscardHidden === "boolean" ? src.autoDiscardHidden : false;
+    typeof src.autoDiscardHidden === "boolean" ? src.autoDiscardHidden : true;
 
   let minutes = DEFAULT_CONFIG.idleHiddenMinutes;
   if (src.idleHiddenMinutes !== undefined) {
@@ -186,136 +176,6 @@ async function discardTabs(ids) {
   return freed;
 }
 
-function validatePowerMemory(mem) {
-  if (!mem || typeof mem !== "object") return null;
-  const pss = mem.browserPssMib;
-  const avail = mem.availMib;
-  const total = mem.totalMib;
-  const processes = mem.processes;
-  if (
-    typeof pss !== "number" ||
-    !Number.isFinite(pss) ||
-    pss < 0 ||
-    typeof avail !== "number" ||
-    !Number.isFinite(avail) ||
-    avail < 0 ||
-    typeof total !== "number" ||
-    !Number.isFinite(total) ||
-    total < 0 ||
-    typeof processes !== "number" ||
-    !Number.isInteger(processes) ||
-    processes < 0
-  ) {
-    return null;
-  }
-  return {
-    browserPssMib: pss,
-    availMib: avail,
-    totalMib: total,
-    processes,
-  };
-}
-
-function withTimeout(promise, ms) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new Error("timeout"));
-    }, ms);
-    Promise.resolve(promise).then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
-}
-
-async function powerCall(message, timeoutMs = POWER_TIMEOUT_MS) {
-  if (
-    !browser.runtime ||
-    typeof browser.runtime.sendMessage !== "function"
-  ) {
-    return null;
-  }
-  try {
-    const resp = await withTimeout(
-      browser.runtime.sendMessage(POWER_EXT_ID, message),
-      timeoutMs
-    );
-    if (!resp || typeof resp !== "object" || resp.ok !== true) {
-      return null;
-    }
-    return resp;
-  } catch (_e) {
-    return null;
-  }
-}
-
-async function pushPowerPolicy() {
-  await powerCall(
-    { type: "powerPolicy", config: configSnapshot() },
-    POWER_TIMEOUT_MS
-  );
-}
-
-async function probePower() {
-  const resp = await powerCall({ type: "powerState" });
-  if (!resp || !resp.data || typeof resp.data !== "object") {
-    powerStatus = {
-      available: false,
-      connected: false,
-      error: null,
-      memory: null,
-    };
-    return powerStatus;
-  }
-  const data = resp.data;
-  if (data.error === "engine_unavailable") {
-    powerStatus = {
-      available: false,
-      connected: false,
-      error: "engine_unavailable",
-      memory: null,
-    };
-    return powerStatus;
-  }
-  const memory = validatePowerMemory(data.memory);
-  const connected = data.connected === true && memory !== null;
-  const error =
-    connected
-      ? null
-      : typeof data.error === "string" && data.error
-        ? data.error
-        : "Engine offline";
-  powerStatus = {
-    available: true,
-    connected,
-    error,
-    memory: connected ? memory : null,
-  };
-  return powerStatus;
-}
-
-function powerPublic() {
-  return {
-    available: powerStatus.available,
-    connected: powerStatus.connected,
-    error: powerStatus.connected ? null : powerStatus.error,
-    memory: powerStatus.connected ? { ...powerStatus.memory } : null,
-  };
-}
-
 async function updateBadge() {
   let tabs = [];
   try {
@@ -351,12 +211,11 @@ async function buildState() {
   const total = list.length;
   const sleeping = list.filter((t) => t && t.discarded === true).length;
   const eligible = list.filter((t) => isEligibleTab(t, config)).length;
-  const mode = powerStatus.available ? "power" : "basic";
   return {
-    mode,
+    mode: "basic",
+    enabled: config.enabled,
     config: configSnapshot(),
     tabs: { total, sleeping, eligible },
-    power: powerPublic(),
     lastAction: lastAction ? { ...lastAction } : null,
   };
 }
@@ -423,43 +282,7 @@ async function freezeTabs(kind) {
     at: Date.now(),
   };
   await updateBadge();
-  return ok({ freed, mode: powerStatus.available ? "power" : "basic" });
-}
-
-async function compactAction() {
-  if (compactInFlight) {
-    return fail("busy", "Memory compaction is already running");
-  }
-  compactInFlight = true;
-  try {
-    const status = await probePower();
-    if (!status.available) {
-      if (status.error === "engine_unavailable") {
-        return fail("engine_unavailable", "Zen engine interface is unavailable");
-      }
-      return fail("power_unavailable", "Power companion is not installed");
-    }
-    if (!status.connected) {
-      return fail("power_unavailable", "Native memory engine is offline");
-    }
-    const resp = await powerCall(
-      { type: "powerCompact" },
-      POWER_COMPACT_TIMEOUT_MS
-    );
-    if (
-      !resp ||
-      !resp.data ||
-      typeof resp.data.freed !== "number" ||
-      !Number.isFinite(resp.data.freed)
-    ) {
-      return fail("power_unavailable", "Native memory engine did not respond");
-    }
-    const freed = resp.data.freed;
-    lastAction = { kind: "compact", freed, at: Date.now() };
-    return ok({ freed, mode: "power" });
-  } finally {
-    compactInFlight = false;
-  }
+  return ok({ freed, mode: "basic" });
 }
 
 async function updateConfig(patch) {
@@ -467,16 +290,15 @@ async function updateConfig(patch) {
     patch && typeof patch === "object" ? { ...config, ...patch } : config;
   const next = normalizeConfig(merged);
   try {
-    await browser.storage.local.set({ [CONFIG_KEY]: { ...next, allowlistHosts: next.allowlistHosts.slice() } });
+    await browser.storage.local.set({
+      [CONFIG_KEY]: { ...next, allowlistHosts: next.allowlistHosts.slice() },
+    });
   } catch (_e) {
     return fail("storage_failed", "Could not save settings");
   }
   config = next;
   await syncAlarm();
   await updateBadge();
-  pushPowerPolicy().catch(() => {
-    // Companion may not be installed.
-  });
   return ok({ config: configSnapshot() });
 }
 
@@ -493,9 +315,7 @@ async function loadConfig() {
   config = normalized;
   if (raw !== undefined && JSON.stringify(raw) !== JSON.stringify(normalized)) {
     try {
-      await browser.storage.local.set({
-        [CONFIG_KEY]: configSnapshot(),
-      });
+      await browser.storage.local.set({ [CONFIG_KEY]: configSnapshot() });
     } catch (_e) {
       // Keep the validated in-memory config even if migration persistence fails.
     }
@@ -508,7 +328,6 @@ async function handleMessage(msg) {
   }
   switch (msg.type) {
     case "getState": {
-      await probePower();
       return ok(await buildState());
     }
     case "updateConfig": {
@@ -522,13 +341,9 @@ async function handleMessage(msg) {
         // Legacy wire alias: same background-tab eligibility.
         return freezeTabs("freezeOther");
       }
-      if (msg.action === "compact") {
-        return compactAction();
-      }
       return fail("unknown_action", "Unknown action");
     }
     case "retry": {
-      await probePower();
       return ok(await buildState());
     }
     default:
@@ -536,40 +351,15 @@ async function handleMessage(msg) {
   }
 }
 
-async function handleExternalMessage(msg, sender) {
-  if (!sender || sender.id !== POWER_EXT_ID) {
-    return fail("forbidden", "Unauthorized sender");
-  }
-  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
-    return fail("bad_request", "Invalid request");
-  }
-  if (msg.type === "powerPolicyRequest") {
-    return ok({ config: configSnapshot() });
-  }
-  return fail("unknown_message", "Unknown message type");
-}
-
 async function init() {
   await loadConfig();
   await syncAlarm();
-  await probePower();
   await updateBadge();
-  pushPowerPolicy().catch(() => {
-    // Companion may not be installed.
-  });
 }
 
 browser.runtime.onMessage.addListener((msg) =>
   handleMessage(msg).catch(() => fail("internal_error", "Request failed"))
 );
-
-if (browser.runtime.onMessageExternal?.addListener) {
-  browser.runtime.onMessageExternal.addListener((msg, sender) =>
-    handleExternalMessage(msg, sender).catch(() =>
-      fail("internal_error", "Request failed")
-    )
-  );
-}
 
 if (browser.alarms?.onAlarm?.addListener) {
   browser.alarms.onAlarm.addListener((alarm) => {
@@ -607,11 +397,15 @@ if (browser.tabs?.onUpdated?.addListener) {
   });
 }
 
-init().catch(() => {
-  powerStatus = {
-    available: false,
-    connected: false,
-    error: null,
-    memory: null,
+if (typeof globalThis !== "undefined") {
+  globalThis.__zenSlimBackground = {
+    normalizeConfig,
+    sanitizeAllowlist,
+    isEligibleTab,
+    buildState,
   };
+}
+
+init().catch(() => {
+  // Keep defaults; the next popup open reports the failure cleanly.
 });

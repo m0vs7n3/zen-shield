@@ -18,24 +18,11 @@ const modeText = el("mode-text");
 const errorBanner = el("error-banner");
 const errorText = el("error-text");
 const retryBtn = el("retry-btn");
-const statActive = el("stat-active");
+const statTotal = el("stat-total");
 const statSleeping = el("stat-sleeping");
 const statEligible = el("stat-eligible");
 const freezeHiddenBtn = el("freeze-hidden");
-const compactRow = el("compact-row");
-const compactBtn = el("compact");
-const compactReason = el("compact-reason");
-const powerSection = el("power-section");
-const powerOffline = el("power-offline");
-const powerOfflineText = el("power-offline-text");
-const powerRetryBtn = el("power-retry");
-const powerLive = el("power-live");
-const powerPss = el("power-pss");
-const powerAvail = el("power-avail");
-const powerProcs = el("power-procs");
-const powerGauge = el("power-gauge");
-const powerGaugeFill = el("power-gauge-fill");
-const powerGaugeText = el("power-gauge-text");
+const enabledToggle = el("enabled");
 const autoDiscard = el("auto-discard");
 const idleMinutes = el("idle-minutes");
 const protectPinned = el("protect-pinned");
@@ -95,25 +82,11 @@ function parseAllowlistInput(text) {
   return { hosts, invalid };
 }
 
-function fmtMib(value) {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  if (value >= 1024) return `${(value / 1024).toFixed(1)} GiB`;
-  return `${Math.round(value)} MiB`;
-}
-
 function friendlyError(err) {
   const code = err && typeof err.code === "string" ? err.code : "";
   switch (code) {
-    case "power_unavailable":
-      return "Power engine is offline — try Retry.";
-    case "compact_failed":
-      return "Memory compaction failed — try again.";
-    case "busy":
-      return "Memory compaction is already running.";
     case "storage_failed":
       return "Could not save settings — try again.";
-    case "engine_unavailable":
-      return "Zen engine interface unavailable.";
     case "tabs_unavailable":
       return "Could not read open tabs — try again.";
     case "unknown_action":
@@ -129,14 +102,16 @@ function setModePill(text, kind) {
   modePill.className = kind ? `pill ${kind}` : "pill";
 }
 
+function isEnabledState(state) {
+  if (!state) return true;
+  if (typeof state.enabled === "boolean") return state.enabled;
+  return !(state.config && state.config.enabled === false);
+}
+
 function baseFooterText(state) {
-  if (!state) return "Checking engine…";
-  if (state.mode === "power") {
-    return state.power && state.power.connected
-      ? "Power mode — pressure-only tab sleeping."
-      : "Power mode — engine offline.";
-  }
-  return "Basic mode — uses browser tab discard.";
+  if (!state) return "Loading…";
+  if (!isEnabledState(state)) return "Paused — manual freeze still works.";
+  return "Sleeping background tabs after the idle limit.";
 }
 
 function restoreFooter() {
@@ -167,7 +142,8 @@ function hideBanner() {
 
 function applyConfigToForm(cfg) {
   if (!cfg || formDirty) return;
-  autoDiscard.checked = cfg.autoDiscardHidden === true;
+  enabledToggle.checked = cfg.enabled !== false;
+  autoDiscard.checked = cfg.autoDiscardHidden !== false;
   idleMinutes.value = String(clampMinutes(cfg.idleHiddenMinutes));
   protectPinned.checked = cfg.protectPinned !== false;
   protectAudible.checked = cfg.protectAudible !== false;
@@ -176,81 +152,21 @@ function applyConfigToForm(cfg) {
     : "";
 }
 
-function clearPowerNumbers() {
-  powerPss.textContent = "—";
-  powerAvail.textContent = "—";
-  powerProcs.textContent = "—";
-  powerGaugeFill.style.width = "0%";
-  powerGaugeFill.className = "gauge-fill";
-  powerGauge.setAttribute("aria-valuenow", "0");
-  powerGaugeText.textContent = "—";
-}
-
 function applyState(state) {
   currentState = state;
-
-  if (state.mode === "power") {
-    const connected = Boolean(state.power && state.power.connected);
-    setModePill("Memory manager active", connected ? "ok" : "warn");
+  const enabled = isEnabledState(state);
+  if (enabled) {
+    setModePill("Sleeping tabs", "ok");
   } else {
-    setModePill("Basic mode", "");
+    setModePill("Paused", "warn");
   }
 
   const total = Number(state.tabs && state.tabs.total) || 0;
   const sleeping = Number(state.tabs && state.tabs.sleeping) || 0;
   const eligible = Number(state.tabs && state.tabs.eligible) || 0;
-  statActive.textContent = String(Math.max(0, total - sleeping));
+  statTotal.textContent = String(total);
   statSleeping.textContent = String(sleeping);
   statEligible.textContent = String(eligible);
-
-  const powerMode = state.mode === "power" && state.power && state.power.available;
-  powerSection.hidden = !powerMode;
-  compactRow.hidden = !powerMode;
-
-  if (powerMode) {
-    const connected = Boolean(state.power.connected);
-    const memory = connected && state.power.memory ? state.power.memory : null;
-    if (memory) {
-      powerLive.hidden = false;
-      powerOffline.hidden = true;
-      compactBtn.disabled = false;
-      compactReason.hidden = true;
-      compactReason.textContent = "";
-
-      powerPss.textContent = fmtMib(memory.browserPssMib);
-      powerAvail.textContent = fmtMib(memory.availMib);
-      powerProcs.textContent = String(memory.processes);
-
-      const totalMib = Number(memory.totalMib) || 0;
-      const availMib = Number(memory.availMib) || 0;
-      const ratio = totalMib > 0 ? Math.max(0, Math.min(1, availMib / totalMib)) : 0;
-      const pct = ratio * 100;
-      powerGaugeFill.style.width = `${pct.toFixed(1)}%`;
-      powerGaugeFill.className =
-        ratio < 0.1 ? "gauge-fill danger" : ratio < 0.2 ? "gauge-fill warn" : "gauge-fill";
-      powerGauge.setAttribute("aria-valuenow", String(Math.round(pct)));
-      powerGaugeText.textContent = totalMib > 0
-        ? `${fmtMib(availMib)} free of ${fmtMib(totalMib)}`
-        : "—";
-    } else {
-      powerLive.hidden = true;
-      powerOffline.hidden = false;
-      compactBtn.disabled = true;
-      compactReason.hidden = false;
-      compactReason.textContent = "Engine offline";
-      const detail = state.power.error ? ` — ${state.power.error}` : "";
-      powerOfflineText.textContent = `Engine offline${detail}`;
-      clearPowerNumbers();
-      powerGaugeText.textContent = "Engine offline";
-    }
-  } else {
-    clearPowerNumbers();
-    compactReason.hidden = true;
-    compactReason.textContent = "";
-    if (state.power && state.power.error === "engine_unavailable") {
-      showBanner("Power engine unavailable — running in basic mode.");
-    }
-  }
 
   applyConfigToForm(state.config);
 }
@@ -278,8 +194,8 @@ async function refresh(useRetry) {
   const resp = await send({ type: useRetry ? "retry" : "getState" });
   if (seq !== refreshSeq) return;
   if (!resp.ok || !resp.data) {
-    showBanner("Couldn't reach zen-slim background. Retry?");
-    setModePill("Engine offline", "warn");
+    showBanner("Couldn't reach Zen Slim background. Retry?");
+    setModePill("Paused", "warn");
     if (!toastActive) {
       footer.className = "footer";
       footer.textContent = "Background unavailable — Retry.";
@@ -311,6 +227,7 @@ async function saveSettings() {
     const resp = await send({
       type: "updateConfig",
       patch: {
+        enabled: enabledToggle.checked,
         autoDiscardHidden: autoDiscard.checked,
         idleHiddenMinutes: minutes,
         protectPinned: protectPinned.checked,
@@ -332,27 +249,22 @@ async function saveSettings() {
   }
 }
 
-async function runAction(action) {
+async function freezeBackground() {
   if (actionBusy) return;
   actionBusy = true;
   freezeHiddenBtn.disabled = true;
-  compactBtn.disabled = true;
   try {
-    const resp = await send({ type: "action", action });
+    const resp = await send({ type: "action", action: "freezeHidden" });
     if (!resp.ok) {
       showToast(friendlyError(resp && resp.error), "error");
       return;
     }
     const freed = Number(resp.data && resp.data.freed) || 0;
-    if (action === "freezeHidden") {
-      showToast(
-        freed > 0
-          ? `Slept ${freed} background tab${freed === 1 ? "" : "s"}`
-          : "No background tabs to sleep"
-      );
-    } else {
-      showToast(freed > 0 ? `Compacted memory — ${freed} MiB freed` : "Compacted memory");
-    }
+    showToast(
+      freed > 0
+        ? `Slept ${freed} background tab${freed === 1 ? "" : "s"}`
+        : "No background tabs to sleep"
+    );
   } finally {
     actionBusy = false;
     freezeHiddenBtn.disabled = false;
@@ -360,6 +272,7 @@ async function runAction(action) {
   }
 }
 
+enabledToggle.addEventListener("change", markDirty);
 autoDiscard.addEventListener("change", markDirty);
 protectPinned.addEventListener("change", markDirty);
 protectAudible.addEventListener("change", markDirty);
@@ -378,29 +291,18 @@ saveBtn.addEventListener("click", () => {
 });
 
 freezeHiddenBtn.addEventListener("click", () => {
-  runAction("freezeHidden").catch(() => {});
-});
-
-compactBtn.addEventListener("click", () => {
-  runAction("compact").catch(() => {});
+  freezeBackground().catch(() => {});
 });
 
 async function retryEngine() {
   hideBanner();
-  setModePill("Checking engine…", "");
-  if (!toastActive) footer.textContent = "Checking engine…";
+  if (!toastActive) footer.textContent = "Loading…";
   await refresh(true);
 }
 
 retryBtn.addEventListener("click", () => {
   retryEngine().catch(() => {});
 });
-
-if (powerRetryBtn) {
-  powerRetryBtn.addEventListener("click", () => {
-    retryEngine().catch(() => {});
-  });
-}
 
 function scheduleRefresh() {
   if (tabRefreshTimer) return;
@@ -413,7 +315,7 @@ function scheduleRefresh() {
 if (browser.storage && browser.storage.onChanged && browser.storage.onChanged.addListener) {
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes) return;
-    if (changes.config || changes.powerConfig) {
+    if (changes.config) {
       scheduleRefresh();
     }
   });
@@ -434,7 +336,20 @@ if (browser.tabs) {
   }
 }
 
+if (typeof globalThis !== "undefined") {
+  globalThis.__zenSlimPopup = {
+    clampMinutes,
+    normalizeHostEntry,
+    parseAllowlistInput,
+    applyState,
+    refresh,
+    getState() {
+      return currentState;
+    },
+  };
+}
+
 refresh(false).catch(() => {
-  showBanner("Couldn't reach zen-slim background. Retry?");
-  setModePill("Engine offline", "warn");
+  showBanner("Couldn't reach Zen Slim background. Retry?");
+  setModePill("Paused", "warn");
 });
