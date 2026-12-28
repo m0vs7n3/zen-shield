@@ -83,8 +83,14 @@ node scripts/bench-latency.mjs        # optional reproducible latency check
 
 **B. Persistent in a local profile (unsigned):**
 1. Copy the XPI(s) into `<profile>/extensions/` (e.g. `zen-shield@neonbrowser.org.xpi`, `zen-slim@neonbrowser.org.xpi`).
-2. Add `user_pref("xpinstall.signatures.required", false);` to `<profile>/user.js` and restart Zen.
-   This disables add-on signature enforcement for that whole profile — use a dedicated profile if that matters to you. Release-channel Firefox ignores this pref; Zen and Firefox ESR/Dev Edition/Nightly honour it.
+2. Add both lines to `<profile>/user.js` and restart Zen:
+
+   ```js
+   user_pref("xpinstall.signatures.required", false);
+   user_pref("extensions.autoDisableScopes", 0);
+   ```
+
+   `autoDisableScopes=0` is required: without it Zen sideloads locally copied XPIs as disabled (`userDisabled=true`). Both prefs weaken add-on signature enforcement for that whole profile — use a dedicated profile if that matters. Release-channel Firefox ignores them; Zen and Firefox ESR/Dev Edition/Nightly honour them.
 
 ### Optional: enable Power mode (opt-in, per profile)
 
