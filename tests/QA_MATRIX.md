@@ -32,7 +32,7 @@ Automated JS inventory (all passing currently):
 - `tests/js/core-fixtures.test.mjs` — 2 tests
 
 Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspace`
-(46 core, 3 wasm, 15 slim). Fixtures: `tests/fixtures/url_cleaner_cases.json`,
+(46 core, 3 wasm, 18 slim). Fixtures: `tests/fixtures/url_cleaner_cases.json`,
 `tests/fixtures/core_toggle_cases.json`.
 
 ## A. zen-shield background + core (schema 3)

@@ -167,8 +167,8 @@ All benchmarks are reproducible from this repo; raw data lives in `docs/benchmar
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                 # 64 Rust tests (46 core, 3 wasm ABI, 15 zen-slim CLI)
-npm ci && npm run lint && npm test     # ESLint + 130 Node tests (23 suites)
+cargo test --workspace                 # 67 Rust tests (46 core, 3 wasm ABI, 18 zen-slim CLI)
+npm ci && npm run lint && npm test     # ESLint + 136 Node tests (25 suites)
 bash scripts/package-shield.sh && bash scripts/package-ext.sh
 bash scripts/check-sizes.sh            # WASM ≤ 230 KiB, binary ≤ 3 MiB, prints XPI sizes
 python3 scripts/smoke-zen.py           # headless Zen: shield + slim active, no extension JS errors
