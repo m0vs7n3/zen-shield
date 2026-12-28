@@ -694,6 +694,7 @@ function waitForDns(host, timeoutMs) {
 
 function shouldRunDnsGuard(details, initiatorUrl) {
   if (!config.enabled || !config.lan_guard_enabled) return false;
+  if (!config.lan_block_dns_rebinding && !config.lan_block_cname_cloaking) return false;
   if (!initiatorUrl || !isPublicHttpUrl(initiatorUrl)) return false;
   const targetHost = hostOf(details.url);
   if (!targetHost || isLiteralHost(targetHost)) return false;
@@ -930,6 +931,7 @@ function handleBeforeRequestReady(details) {
     return waitForDns(targetHost, config.dns_timeout_ms).then((outcome) => {
       if (outcome.timedOut || !outcome.info) return {};
       if (!config.enabled || !config.lan_guard_enabled) return {};
+      if (!config.lan_block_dns_rebinding && !config.lan_block_cname_cloaking) return {};
       return applyDnsGuard(details, initiatorUrl, outcome.info);
     });
   }
