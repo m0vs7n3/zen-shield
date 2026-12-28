@@ -1,10 +1,7 @@
-use serde::{Deserialize, Serialize};
-
 pub const BLOCK_START: &str = "// >>> zen-slim managed block (start)";
 pub const BLOCK_END: &str = "// <<< zen-slim managed block (end)";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     Balanced,
     Aggressive,
@@ -29,13 +26,10 @@ impl Preset {
     }
 }
 
-pub fn render_managed_block(preset: Preset, with_extension: bool, with_shield: bool) -> String {
+pub fn render_managed_block(preset: Preset, with_shield: bool) -> String {
     let mut lines: Vec<String> = vec![
         BLOCK_START.to_string(),
-        format!(
-            "// Preset: {} (generated for Zen Browser 1.28b)",
-            preset.name()
-        ),
+        format!("// Preset: {} (zen-slim)", preset.name()),
         "// Safe to remove with: zen-slim revert".to_string(),
         "".to_string(),
         "// --- Process pool & Fission tuning ---".to_string(),
@@ -149,17 +143,12 @@ pub fn render_managed_block(preset: Preset, with_extension: bool, with_shield: b
         ]);
     }
 
-    if with_extension || with_shield {
-        lines.extend([
-            "".to_string(),
-            "// --- Local unsigned zen-slim / zen-shield extension sideload ---".to_string(),
-            r#"user_pref("xpinstall.signatures.required", false);"#.to_string(),
-            r#"user_pref("extensions.autoDisableScopes", 0);"#.to_string(),
-        ]);
-        if with_extension {
-            lines.push(r#"user_pref("extensions.experiments.enabled", true);"#.to_string());
-        }
-    }
+    lines.extend([
+        "".to_string(),
+        "// --- Local unsigned zen-slim / zen-shield extension sideload ---".to_string(),
+        r#"user_pref("xpinstall.signatures.required", false);"#.to_string(),
+        r#"user_pref("extensions.autoDisableScopes", 0);"#.to_string(),
+    ]);
 
     lines.push(BLOCK_END.to_string());
     lines.push(String::new());
@@ -203,26 +192,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presets_parse_and_name() {
+        assert_eq!(Preset::parse("balanced").unwrap(), Preset::Balanced);
+        assert_eq!(Preset::parse("aggressive").unwrap(), Preset::Aggressive);
+        assert!(Preset::parse("other").is_err());
+        assert_eq!(Preset::Balanced.name(), "balanced");
+        assert_eq!(Preset::Aggressive.name(), "aggressive");
+    }
+
+    #[test]
     fn merge_and_strip_preserve_user_lines() {
         let orig = r#"user_pref("custom.pref", 42);"#.to_string() + "\n";
-        let block = render_managed_block(Preset::Balanced, false, false);
+        let block = render_managed_block(Preset::Balanced, false);
         let merged = merge_user_js(&orig, &block);
         assert!(merged.contains(r#"user_pref("custom.pref", 42);"#));
         assert!(merged.contains(BLOCK_START));
         assert!(merged.contains(BLOCK_END));
 
         // Re-applying is idempotent
-        let merged_again = merge_user_js(
-            &merged,
-            &render_managed_block(Preset::Aggressive, true, true),
-        );
+        let merged_again = merge_user_js(&merged, &render_managed_block(Preset::Aggressive, true));
         assert_eq!(merged_again.matches(BLOCK_START).count(), 1);
         assert!(merged_again.contains(r#"user_pref("zen.theme.acrylic-urlbar", false);"#));
         assert!(merged_again.contains(r#"user_pref("xpinstall.signatures.required", false);"#));
+        assert!(merged_again.contains(r#"user_pref("extensions.autoDisableScopes", 0);"#));
         assert!(merged_again.contains(r#"user_pref("privacy.fingerprintingProtection", true);"#));
+        assert!(!merged_again.contains("extensions.experiments.enabled"));
 
         let restored = strip_managed_block(&merged_again);
         assert_eq!(restored, orig);
+    }
+
+    #[test]
+    fn embedded_slim_block_has_unsigned_prefs_without_experiments() {
+        let block = render_managed_block(Preset::Balanced, false);
+        assert!(block.contains(r#"user_pref("xpinstall.signatures.required", false);"#));
+        assert!(block.contains(r#"user_pref("extensions.autoDisableScopes", 0);"#));
+        assert!(!block.contains("experiments"));
+        assert!(!block.contains("privacy.fingerprintingProtection"));
+        assert!(!block.to_ascii_lowercase().contains("supervisor"));
+        assert!(!block.to_ascii_lowercase().contains("upgraded"));
+    }
+
+    #[test]
+    fn shield_block_adds_native_privacy_prefs() {
+        let block = render_managed_block(Preset::Balanced, true);
+        assert!(block.contains(r#"user_pref("privacy.fingerprintingProtection", true);"#));
+        assert!(block.contains(r#"user_pref("dom.security.https_only_mode", true);"#));
+        assert!(block.contains(r#"user_pref("network.cookie.cookieBehavior", 5);"#));
+        assert!(block.contains(r#"user_pref("xpinstall.signatures.required", false);"#));
     }
 
     #[test]

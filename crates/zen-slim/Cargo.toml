@@ -4,12 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-sacrifice Gecko memory compactor and surgical workspace-aware tab supervisor for Zen Browser."
+description = "zen-slim: embed lightweight tab sleeping and safe Zen prefs into a Zen profile"
 
 [[bin]]
 name = "zen-slim"
 path = "src/main.rs"
-
-[dependencies]
-serde.workspace = true
-serde_json.workspace = true
