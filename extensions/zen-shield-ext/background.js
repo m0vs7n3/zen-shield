@@ -1,30 +1,56 @@
 "use strict";
 
-const CONFIG_SCHEMA = 2;
+const CONFIG_SCHEMA = 3;
 const BOOLEAN_CONFIG_KEYS = [
   "enabled",
-  "heuristic_enabled",
-  "lan_guard_enabled",
   "url_cleaner_enabled",
-  "referer_trim_enabled",
-  "gpc_enabled",
+  "url_strip_params",
+  "url_unwrap_redirects",
+  "heuristic_enabled",
+  "heuristic_learn_cookies",
+  "heuristic_learn_query_ids",
+  "heuristic_learn_etags",
+  "heuristic_learn_cname",
   "strict_block_learned",
+  "cookie_protection_enabled",
+  "lan_guard_enabled",
+  "lan_block_private_ips",
+  "lan_block_dns_rebinding",
+  "lan_block_cname_cloaking",
+  "gpc_enabled",
+  "referer_trim_enabled",
 ];
+const NUMBER_CONFIG_KEYS = ["tracking_threshold", "dns_timeout_ms"];
+const NUMBER_CONFIG_SPEC = {
+  tracking_threshold: { min: 2, max: 5, fallback: 3 },
+  dns_timeout_ms: { min: 10, max: 250, fallback: 25 },
+};
 const LIST_CONFIG_KEYS = ["allowlist_hosts", "burn_on_close_hosts"];
 const DEFAULT_CONFIG_VALUES = {
   enabled: true,
-  heuristic_enabled: true,
-  lan_guard_enabled: true,
   url_cleaner_enabled: true,
-  referer_trim_enabled: true,
-  gpc_enabled: true,
+  url_strip_params: true,
+  url_unwrap_redirects: true,
+  heuristic_enabled: true,
+  heuristic_learn_cookies: true,
+  heuristic_learn_query_ids: true,
+  heuristic_learn_etags: true,
+  heuristic_learn_cname: true,
+  tracking_threshold: 3,
   strict_block_learned: false,
+  cookie_protection_enabled: true,
+  lan_guard_enabled: true,
+  lan_block_private_ips: true,
+  lan_block_dns_rebinding: true,
+  lan_block_cname_cloaking: true,
+  gpc_enabled: true,
+  referer_trim_enabled: true,
   allowlist_hosts: [],
   burn_on_close_hosts: [],
+  dns_timeout_ms: 25,
 };
 
 const INIT_TIMEOUT_MS = 2000;
-const DNS_TIMEOUT_MS = 25;
 const DNS_SUCCESS_TTL_MS = 5 * 60 * 1000;
 const DNS_NEGATIVE_TTL_MS = 60 * 1000;
 const DNS_MAX_ENTRIES = 2048;
@@ -155,6 +181,14 @@ function normalizeHostList(value) {
   return out;
 }
 
+function clampConfigNumber(key, value) {
+  const spec = NUMBER_CONFIG_SPEC[key];
+  if (!spec) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const intVal = Math.trunc(value);
+  return Math.min(spec.max, Math.max(spec.min, intVal));
+}
+
 function buildConfig(base, clean) {
   const source = base && typeof base === "object" ? base : {};
   const patch = clean && typeof clean === "object" ? clean : {};
@@ -166,6 +200,16 @@ function buildConfig(base, clean) {
       out[key] = source[key];
     } else {
       out[key] = Boolean(DEFAULT_CONFIG_VALUES[key]);
+    }
+  }
+  for (const key of NUMBER_CONFIG_KEYS) {
+    const patched = clampConfigNumber(key, patch[key]);
+    if (patched !== undefined) {
+      out[key] = patched;
+    } else {
+      const sourced = clampConfigNumber(key, source[key]);
+      out[key] =
+        sourced !== undefined ? sourced : NUMBER_CONFIG_SPEC[key].fallback;
     }
   }
   for (const key of LIST_CONFIG_KEYS) {
@@ -188,6 +232,12 @@ function sanitizeConfigPatch(patch) {
       out[key] = patch[key];
     }
   }
+  for (const key of NUMBER_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) {
+      const value = clampConfigNumber(key, patch[key]);
+      if (value !== undefined) out[key] = value;
+    }
+  }
   for (const key of LIST_CONFIG_KEYS) {
     if (Object.prototype.hasOwnProperty.call(patch, key) && Array.isArray(patch[key])) {
       out[key] = normalizeHostList(patch[key]);
@@ -200,8 +250,8 @@ function migrateConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return buildConfig(DEFAULT_CONFIG_VALUES, {});
   }
-  // Only whitelisted keys survive: legacy ua_global/ua_per_domain/
-  // canvas_noise_hosts and any unknown keys are stripped, schema becomes 2.
+  // Only whitelisted keys survive: legacy keys and unknown keys are stripped,
+  // wrong types fall back to defaults, numbers are clamped, schema becomes 3.
   const clean = sanitizeConfigPatch(raw);
   return buildConfig(DEFAULT_CONFIG_VALUES, clean);
 }
@@ -211,17 +261,7 @@ function publicConfig() {
 }
 
 function coreConfig() {
-  return {
-    enabled: config.enabled,
-    heuristic_enabled: config.heuristic_enabled,
-    lan_guard_enabled: config.lan_guard_enabled,
-    url_cleaner_enabled: config.url_cleaner_enabled,
-    referer_trim_enabled: config.referer_trim_enabled,
-    gpc_enabled: config.gpc_enabled,
-    strict_block_learned: config.strict_block_learned,
-    allowlist_hosts: config.allowlist_hosts.slice(),
-    burn_on_close_hosts: config.burn_on_close_hosts.slice(),
-  };
+  return publicConfig();
 }
 
 function isHostMatchList(host, list) {
@@ -887,7 +927,7 @@ function handleBeforeRequestReady(details) {
     if (cached) {
       return applyDnsGuard(details, initiatorUrl, cached);
     }
-    return waitForDns(targetHost, DNS_TIMEOUT_MS).then((outcome) => {
+    return waitForDns(targetHost, config.dns_timeout_ms).then((outcome) => {
       if (outcome.timedOut || !outcome.info) return {};
       if (!config.enabled || !config.lan_guard_enabled) return {};
       return applyDnsGuard(details, initiatorUrl, outcome.info);
@@ -1214,6 +1254,25 @@ async function handleUpdateConfig(patch) {
   return okEnvelope({ config: publicConfig() });
 }
 
+async function handleResetConfig() {
+  const previous = config;
+  config = buildConfig(DEFAULT_CONFIG_VALUES, {});
+  try {
+    await saveConfig();
+  } catch (_e) {
+    config = previous;
+    if (wasmReady) {
+      try {
+        shieldCallSync({ cmd: "update_config", config: coreConfig() });
+      } catch (_err) {
+        // Ignore rollback sync failure.
+      }
+    }
+    return errorEnvelope("config_failed", "Failed to reset configuration");
+  }
+  return okEnvelope({ config: publicConfig() });
+}
+
 async function handleSiteAction(msg) {
   const action = typeof msg.action === "string" ? msg.action : "";
   if (action === "clearCache") {
@@ -1327,6 +1386,8 @@ async function handleMessage(msg) {
       return okEnvelope(await buildState());
     case "updateConfig":
       return handleUpdateConfig(msg.patch);
+    case "resetConfig":
+      return handleResetConfig();
     case "site":
       return handleSiteAction(msg);
     case "setDomainOverride":

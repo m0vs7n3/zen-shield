@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "zen-shield",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Modular Rust-WASM privacy & security engine: adaptive heuristic tracker learner, LAN/IPv6/DNS-rebinding guard, smart URL sanitizer, GPC/Referer shield, and site data surgeon.",
   "browser_specific_settings": {
     "gecko": {
