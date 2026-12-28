@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::presets::{
-    merge_user_js, render_managed_block, strip_managed_block, Preset, BLOCK_END, BLOCK_START,
+    has_unterminated_managed_block, merge_user_js, render_managed_block, strip_managed_block,
+    Preset, BLOCK_END, BLOCK_START,
 };
 
 pub const EXT_ID: &str = "zen-slim@neonbrowser.org";
@@ -59,7 +60,21 @@ pub(crate) fn discover_profile_in(home: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+fn unquote_ini_value(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        let first = bytes[0];
+        let last = bytes[s.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return s[1..s.len() - 1].to_string();
+        }
+    }
+    s.to_string()
+}
+
 fn resolve_ini_path(base: &Path, is_relative: bool, value: &str) -> PathBuf {
+    let value = unquote_ini_value(value);
     if is_relative {
         base.join(value)
     } else {
@@ -112,19 +127,23 @@ fn parse_profiles_ini(ini: &Path) -> Result<PathBuf, String> {
                 .map(|(_, v)| v.as_str())
         };
         if name.starts_with("Install") {
-            if let Some(def) = get("Default") {
+            if let Some(def_raw) = get("Default") {
+                let def = unquote_ini_value(def_raw);
                 if !def.is_empty() && def != "1" {
-                    add_entry(resolve_ini_path(base, true, def), true);
+                    add_entry(resolve_ini_path(base, true, &def), true);
                 }
             }
         }
-        if let Some(path) = get("Path") {
+        if let Some(path_raw) = get("Path") {
+            let path = unquote_ini_value(path_raw);
             if path.is_empty() {
                 continue;
             }
             let is_relative = get("IsRelative").map(|v| v != "0").unwrap_or(true);
-            let is_default = get("Default").map(|v| v == "1").unwrap_or(false);
-            add_entry(resolve_ini_path(base, is_relative, path), is_default);
+            let is_default = get("Default")
+                .map(|v| unquote_ini_value(v) == "1")
+                .unwrap_or(false);
+            add_entry(resolve_ini_path(base, is_relative, &path), is_default);
         }
     }
 
@@ -178,9 +197,28 @@ pub(crate) fn embed_preset_with_home(
     shield_xpi_path: Option<&Path>,
     dry_run: bool,
 ) -> Result<(), String> {
+    let metadata = fs::metadata(profile).map_err(|e| {
+        format!(
+            "profile directory does not exist: {} ({e})",
+            profile.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "profile path is not a directory: {}",
+            profile.display()
+        ));
+    }
+
     let block = render_managed_block(preset, with_shield);
     let user_js_path = profile.join("user.js");
     let existing = fs::read_to_string(&user_js_path).unwrap_or_default();
+    if has_unterminated_managed_block(&existing) {
+        return Err(format!(
+            "refusing to embed: {} contains an unterminated zen-slim managed block; fix or remove it first",
+            user_js_path.display()
+        ));
+    }
     let merged = merge_user_js(&existing, &block);
 
     if dry_run {
@@ -209,8 +247,6 @@ pub(crate) fn embed_preset_with_home(
         None
     };
 
-    fs::create_dir_all(profile)
-        .map_err(|e| format!("failed to create profile {}: {e}", profile.display()))?;
     fs::write(&user_js_path, &merged)
         .map_err(|e| format!("failed to write {}: {e}", user_js_path.display()))?;
     println!(
@@ -392,6 +428,7 @@ mod tests {
         let home = root.join("home");
         let profile = root.join("profile");
         fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
         let slim_xpi = make_xpi(&root, "slim.xpi");
         let shield_xpi = make_xpi(&root, "shield.xpi");
 
@@ -468,8 +505,124 @@ mod tests {
         let home = root.join("home");
         let profile = root.join("profile");
         fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
         embed_preset_with_home(&profile, &home, Preset::Balanced, false, None, None, true).unwrap();
-        assert!(!profile.exists());
+        assert!(!profile.join("user.js").exists());
+        assert!(!profile.join("extensions").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embed_refuses_unterminated_block_and_works_after_fix() {
+        let root = temp_dir("unterminated");
+        let home = root.join("home");
+        let profile = root.join("profile");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let slim_xpi = make_xpi(&root, "slim.xpi");
+        let user_js = profile.join("user.js");
+        let malformed = format!(
+            "user_pref(\"custom.before\", 1);\n{BLOCK_START}\nuser_pref(\"custom.after\", 2);\n"
+        );
+        fs::write(&user_js, &malformed).unwrap();
+
+        for dry_run in [false, true] {
+            let err = embed_preset_with_home(
+                &profile,
+                &home,
+                Preset::Balanced,
+                false,
+                Some(&slim_xpi),
+                None,
+                dry_run,
+            )
+            .unwrap_err();
+            assert!(err.contains("unterminated"), "clear error: {err}");
+            assert_eq!(fs::read_to_string(&user_js).unwrap(), malformed);
+            assert!(!profile.join("extensions").exists());
+        }
+
+        // User fixes the block; embedding then works and revert preserves edits.
+        let fixed = "user_pref(\"custom.before\", 1);\nuser_pref(\"custom.after\", 2);\n";
+        fs::write(&user_js, fixed).unwrap();
+        embed_preset_with_home(
+            &profile,
+            &home,
+            Preset::Balanced,
+            false,
+            Some(&slim_xpi),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(profile
+            .join("extensions")
+            .join(format!("{EXT_ID}.xpi"))
+            .exists());
+
+        revert_preset_at(&profile, &home).unwrap();
+        let after = fs::read_to_string(&user_js).unwrap();
+        assert_eq!(after, fixed);
+        assert!(!after.contains(BLOCK_START));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embed_rejects_nonexistent_or_non_directory_profile() {
+        let root = temp_dir("missing-profile");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let slim_xpi = make_xpi(&root, "slim.xpi");
+        let missing = root.join("does-not-exist");
+        for dry_run in [false, true] {
+            let err = embed_preset_with_home(
+                &missing,
+                &home,
+                Preset::Balanced,
+                false,
+                Some(&slim_xpi),
+                None,
+                dry_run,
+            )
+            .unwrap_err();
+            assert!(err.contains("does-not-exist"), "names path: {err}");
+            assert!(err.contains("does not exist"), "clear reason: {err}");
+            assert!(!missing.exists(), "must not create profile directory");
+        }
+
+        let not_dir = root.join("profile-file");
+        fs::write(&not_dir, b"file").unwrap();
+        let err = embed_preset_with_home(
+            &not_dir,
+            &home,
+            Preset::Balanced,
+            false,
+            Some(&slim_xpi),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a directory"), "clear reason: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profiles_ini_quoted_values_are_unquoted() {
+        let root = temp_dir("quoted");
+        let home = root.join("home");
+        let zen_dir = home.join(".config/zen");
+        let real_profile = zen_dir.join("Profiles/Quoted Profile");
+        fs::create_dir_all(&real_profile).unwrap();
+        fs::write(real_profile.join("prefs.js"), "").unwrap();
+        fs::write(
+            zen_dir.join("profiles.ini"),
+            "[Profile0]\nName=quoted\nIsRelative=1\nPath=\"Profiles/Quoted Profile\"\nDefault=\"1\"\n\n\
+             [Profile1]\nName=other\nIsRelative=1\nPath=\"Profiles/Other Profile\"\n",
+        )
+        .unwrap();
+        let found = discover_profile_in(&home).unwrap();
+        assert_eq!(found, real_profile);
+        assert!(!found.to_string_lossy().contains('"'));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -479,6 +632,7 @@ mod tests {
         let home = root.join("home");
         let profile = root.join("profile");
         fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
         let slim_xpi = make_xpi(&root, "slim.xpi");
         let shield_xpi = make_xpi(&root, "shield.xpi");
 
@@ -540,6 +694,7 @@ mod tests {
         let home = root.join("home");
         let profile = root.join("profile");
         fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
         let slim_xpi = make_xpi(&root, "slim.xpi");
         embed_preset_with_home(
             &profile,

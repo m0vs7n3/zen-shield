@@ -155,6 +155,19 @@ pub fn render_managed_block(preset: Preset, with_shield: bool) -> String {
     lines.join("\n")
 }
 
+/// True if any managed block start marker lacks a matching end marker.
+pub fn has_unterminated_managed_block(existing: &str) -> bool {
+    let mut rest = existing;
+    while let Some(start) = rest.find(BLOCK_START) {
+        let after_start = &rest[start + BLOCK_START.len()..];
+        let Some(end) = after_start.find(BLOCK_END) else {
+            return true;
+        };
+        rest = &after_start[end + BLOCK_END.len()..];
+    }
+    false
+}
+
 pub fn merge_user_js(existing: &str, block: &str) -> String {
     let stripped = strip_managed_block(existing);
     let trimmed = stripped.trim_end();
@@ -248,9 +261,14 @@ mod tests {
             "user_pref(\"custom.before\", 1);\n{BLOCK_START}\nuser_pref(\"custom.inside\", 2);\nuser_pref(\"custom.after\", 3);\n"
         );
         assert_eq!(strip_managed_block(&malformed), malformed);
+        assert!(has_unterminated_managed_block(&malformed));
         // Merging still preserves the malformed text verbatim above the new block.
         let merged = merge_user_js(&malformed, "// new\n");
         assert!(merged.starts_with(&malformed));
+        assert!(!has_unterminated_managed_block(&render_managed_block(
+            Preset::Balanced,
+            false
+        )));
     }
 
     #[test]
