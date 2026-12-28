@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Live apples-to-apples benchmark: Stock Zen 1.28b vs the configured profile
-(zen-slim balanced preset + zen-slim extension + zen-shield + native privacy prefs).
+"""Live apples-to-apples benchmark: Stock Zen 1.28b vs a slim-embedded profile
+(managed user.js preset + zen-slim extension via `zen-slim embed`).
 
 Both arms use the same browser binary and identical scenario parameters; only the
-prepared profile differs. The opt profile is prepared with an isolated HOME and a
-temp --host-manifest-dir so running the benchmark never mutates the user's $HOME.
+prepared profile differs. Both profiles use an isolated temp HOME + profile, so
+running the benchmark never mutates the user's real $HOME or browser profile.
 Results are local synthetic scenarios, not a general performance guarantee.
 
 Scenarios (all run sequentially, never touching port 8080):
@@ -30,8 +30,14 @@ import urllib.parse
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZEN_SLIM = os.path.join(REPO_ROOT, "target/release/zen-slim")
-SHIELD_XPI = os.path.join(REPO_ROOT, "extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi")
 SLIM_XPI = os.path.join(REPO_ROOT, "extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi")
+
+SCENARIO_WINDOWS = {
+    "idle": {"settle_s": 60, "cpu_window_s": 20.0},
+    "churn": {"settle_s": 35, "cpu_window_s": 4.0},
+    "mixed": {"settle_s": 35, "cpu_window_s": 4.0},
+    "privacy": {"settle_s": 18, "cpu_window_s": 3.0},
+}
 
 BASE_PREFS = """\
 user_pref("browser.startup.homepage", "{homepage}");
@@ -214,10 +220,15 @@ def stop_proc(proc):
                 pass
 
 
-def measure_instance(prof: str, settle_s: int, cpu_window_s: float = 4.0, slim_log: str = ""):
+def sandbox_home_for(prof: str) -> str:
+    home = os.path.join(prof, "home")
+    os.makedirs(home, exist_ok=True)
+    return home
+
+
+def measure_instance(prof: str, settle_s: int, cpu_window_s: float = 4.0):
     env = os.environ.copy()
-    if slim_log:
-        env["ZEN_SLIM_HOST_LOG"] = slim_log
+    env["HOME"] = sandbox_home_for(prof)
     proc = subprocess.Popen(
         ["zen-browser", "--new-instance", "--profile", prof, "--no-remote"],
         stdout=subprocess.DEVNULL,
@@ -245,47 +256,39 @@ def measure_instance(prof: str, settle_s: int, cpu_window_s: float = 4.0, slim_l
 
 def prepare_profile(mode: str, urls: list, extra_prefs: str = ""):
     prof = tempfile.mkdtemp(prefix=f"zen-bench-{mode}-")
+    sandbox_home = sandbox_home_for(prof)
     homepage = "|".join(urls)
     with open(os.path.join(prof, "user.js"), "w") as f:
-        f.write(BASE_PREFS.format(homepage="about:blank" if mode == "opt" else homepage))
+        f.write(BASE_PREFS.format(homepage="about:blank" if mode == "slim" else homepage))
         f.write(extra_prefs)
 
-    if mode == "opt":
+    if mode == "slim":
         if not os.path.isfile(ZEN_SLIM):
             raise SystemExit(
                 f"error: zen-slim release binary not found: {ZEN_SLIM}\n"
                 "       Run: cargo build --release --bin zen-slim"
             )
-        for label, path in (("zen-slim XPI", SLIM_XPI), ("zen-shield XPI", SHIELD_XPI)):
-            if not os.path.isfile(path):
-                raise SystemExit(
-                    f"error: {label} not found: {path}\n"
-                    "       Run ./scripts/package-ext.sh and ./scripts/package-shield.sh"
-                )
-        # Isolate HOME and redirect the host manifest dir into the temp profile so
-        # zen-slim apply never writes ~/.local/libexec or ~/.mozilla/native-messaging-hosts.
-        sandbox_home = os.path.join(prof, "home")
-        host_manifest_dir = os.path.join(prof, "native-messaging-hosts")
-        os.makedirs(sandbox_home, exist_ok=True)
-        os.makedirs(host_manifest_dir, exist_ok=True)
-        apply_env = os.environ.copy()
-        apply_env["HOME"] = sandbox_home
+        if not os.path.isfile(SLIM_XPI):
+            raise SystemExit(
+                f"error: zen-slim XPI not found: {SLIM_XPI}\n"
+                "       Run ./scripts/package-slim.sh"
+            )
+        embed_env = os.environ.copy()
+        embed_env["HOME"] = sandbox_home
         subprocess.run(
             [
-                ZEN_SLIM, "apply", "--profile", prof, "--preset", "balanced",
-                "--with-extension", "--xpi", SLIM_XPI,
-                "--with-shield", "--shield-xpi", SHIELD_XPI,
-                "--host-manifest-dir", host_manifest_dir,
+                ZEN_SLIM, "embed", "--profile", prof, "--preset", "balanced",
+                "--xpi", SLIM_XPI,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
-            env=apply_env,
+            env=embed_env,
         )
         # Re-apply test-only overrides after managed block (e.g., https_only_mode for local HTTP servers)
         if extra_prefs:
             with open(os.path.join(prof, "user.js"), "a") as f:
                 f.write(extra_prefs)
-        # Warm launch to activate sideloaded extensions before timed measurement
+        # Warm launch to activate sideloaded extension before timed measurement
         warm_env = os.environ.copy()
         warm_env["HOME"] = sandbox_home
         proc = subprocess.Popen(
@@ -328,19 +331,12 @@ def run_mem_scenario(scenario: str, mode: str, base_port: int):
 
     extra = 'user_pref("dom.security.https_only_mode", false);\n'
     prof = prepare_profile(mode, urls, extra)
-    slim_log = os.path.join(prof, "slim.log") if mode == "opt" else ""
     try:
-        res = measure_instance(prof, settle_s=settle, cpu_window_s=cpu_window, slim_log=slim_log)
+        res = measure_instance(prof, settle_s=settle, cpu_window_s=cpu_window)
         with lock:
             res["loaded_tabs"] = len(set(hits))
-        if slim_log and os.path.exists(slim_log):
-            lines = open(slim_log).read().splitlines()
-            res["minimized"] = sum(1 for l in lines if " minimized " in l)
-            disc = [l for l in lines if "discard=[" in l and "discard=[]" not in l]
-            res["discard_events"] = len(disc)
-        else:
-            res["minimized"] = 0
-            res["discard_events"] = 0
+        res["minimized"] = 0
+        res["discard_events"] = 0
         return res
     finally:
         for s in servers:
@@ -473,12 +469,22 @@ def run_privacy_scenario(mode: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenarios", default="idle,churn,mixed,privacy")
+    ap.add_argument(
+        "--json-out",
+        default="/tmp/zen-benchmark-results.json",
+        help="Write machine-readable results JSON to this path "
+        "(default: /tmp/zen-benchmark-results.json)",
+    )
     args = ap.parse_args()
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    valid = {"idle", "churn", "mixed", "privacy"}
+    unknown = [s for s in scenarios if s not in valid]
+    if unknown:
+        ap.error(f"unknown scenario(s): {', '.join(unknown)} (choose from {', '.join(sorted(valid))})")
 
     results = {}
     for sc in scenarios:
-        for mode in ("stock", "opt"):
+        for mode in ("stock", "slim"):
             print(f"Running {sc} / {mode}...", flush=True)
             if sc == "privacy":
                 res = run_privacy_scenario(mode)
@@ -491,31 +497,31 @@ def main():
                 flush=True,
             )
 
-    print("\n## Head-to-Head Benchmark Summary\n")
+    print("\n## Head-to-Head Benchmark Summary (stock vs slim-embedded profile)\n")
     print("| Scenario | Profile | Total (PSS+Swap) | USS | RSS | Procs | CPU % | Difference vs Stock |")
     print("|---|---|---:|---:|---:|---:|---:|---:|")
     for sc in scenarios:
         st = results.get((sc, "stock"))
-        op = results.get((sc, "opt"))
+        slim = results.get((sc, "slim"))
         if st:
             print(
                 f"| `{sc}` | Stock Zen `1.28b` | {st['total_mib']:.1f} MiB | {st['uss_mib']:.1f} MiB | "
                 f"{st['rss_mib']:.1f} MiB | {st['procs']} | {st['cpu_pct']:.1f}% | baseline |"
             )
-        if op and st:
-            diff = op["total_mib"] - st["total_mib"]
+        if slim and st:
+            diff = slim["total_mib"] - st["total_mib"]
             pct = (diff / st["total_mib"] * 100.0) if st["total_mib"] > 0 else 0.0
             print(
-                f"| `{sc}` | **Configured** (preset + zen-slim + zen-shield) | **{op['total_mib']:.1f} MiB** | **{op['uss_mib']:.1f} MiB** | "
-                f"**{op['rss_mib']:.1f} MiB** | **{op['procs']}** | **{op['cpu_pct']:.1f}%** | "
+                f"| `{sc}` | **Slim-embedded** (managed user.js preset + zen-slim extension) | **{slim['total_mib']:.1f} MiB** | **{slim['uss_mib']:.1f} MiB** | "
+                f"**{slim['rss_mib']:.1f} MiB** | **{slim['procs']}** | **{slim['cpu_pct']:.1f}%** | "
                 f"**{diff:+.1f} MiB ({pct:+.1f}%)** |"
             )
 
-    if ("privacy", "stock") in results and ("privacy", "opt") in results:
+    if ("privacy", "stock") in results and ("privacy", "slim") in results:
         sp = results[("privacy", "stock")]["privacy"]
-        op = results[("privacy", "opt")]["privacy"]
-        print("\n## Privacy Lab Observations (`privacy` scenario, local proxy lab)\n")
-        print("| Check | Stock Zen `1.28b` | Configured (preset + zen-slim + zen-shield) |")
+        op = results[("privacy", "slim")]["privacy"]
+        print("\n## Local Lab Request Observations (`privacy` scenario)\n")
+        print("| Check | Stock Zen `1.28b` | Slim-embedded (preset + zen-slim extension) |")
         print("|---|---|---|")
         print(f"| Tracking params stripped (`utm_source`/`fbclid`) | {'PASS' if sp['dirty_clean'] else 'FAIL'} | {'PASS' if op['dirty_clean'] else 'FAIL'} |")
         print(f"| Redirector unwrapped (`google.com/url`) | {'PASS' if sp['redir_clean'] else 'FAIL'} | {'PASS' if op['redir_clean'] else 'FAIL'} |")
@@ -523,10 +529,34 @@ def main():
         print(f"| `Sec-GPC: 1` requests sent | {sp['gpc_hits']} | {op['gpc_hits']} |")
         print(f"| Site-4 tracker `Referer` header | `{sp['s4_ref']}` | `{op['s4_ref']}` |")
 
-    out_json = "/tmp/zen-benchmark-results.json"
-    with open(out_json, "w") as f:
-        json.dump({f"{k[0]}:{k[1]}": v for k, v in results.items()}, f, indent=2)
-    print(f"\nSaved raw JSON -> {out_json}")
+    structured = {
+        "meta": {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "browser": "zen-browser",
+            "modes": ["stock", "slim"],
+            "profile_slim": "slim-embedded (managed user.js preset + zen-slim extension)",
+            "scenarios": scenarios,
+            "windows": {sc: SCENARIO_WINDOWS[sc] for sc in scenarios},
+            "note": "Local synthetic benchmark; both arms use the same browser binary, "
+            "settle/CPU windows, and isolated temp HOME + profile.",
+        },
+        "scenarios": {
+            sc: {
+                mode: results[(sc, mode)]
+                for mode in ("stock", "slim")
+                if (sc, mode) in results
+            }
+            for sc in scenarios
+        },
+    }
+    out_json = args.json_out
+    if out_json:
+        parent = os.path.dirname(os.path.abspath(out_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as f:
+            json.dump(structured, f, indent=2)
+        print(f"\nSaved JSON -> {out_json}")
 
 
 if __name__ == "__main__":

@@ -3,11 +3,12 @@
 // (the same call path as extensions/zen-shield-ext/wasm_bridge.js shieldCallSync).
 //
 // Usage:
-//   node scripts/bench-latency.mjs [--n 2000] [--wasm PATH] [--threshold-ms 5]
+//   node scripts/bench-latency.mjs [--n 2000] [--wasm PATH] [--threshold-ms 5] [--json]
 //
-// Exits non-zero on any malformed/non-ok WASM response, or if p95 exceeds the
-// generous sanity threshold (default 5 ms; this is a smoke check, not a
-// machine-specific microbenchmark assertion).
+// With --json, prints machine-readable JSON to stdout:
+//   {"meta":{"n":N,"wasm_bytes":B,"node":"vX"},"cases":[{"name":...,"avg_us":...,"p50_us":...,"p95_us":...}]}
+// Otherwise prints a human table. Exits non-zero on any malformed/non-ok WASM
+// response, or if p95 exceeds the generous sanity threshold (default 5 ms).
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -21,7 +22,7 @@ const WASM_CANDIDATES = [
 ];
 
 function parseArgs(argv) {
-  const opts = { n: 2000, wasm: "", thresholdMs: 5.0 };
+  const opts = { n: 2000, wasm: "", thresholdMs: 5.0, json: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--n") {
@@ -30,8 +31,12 @@ function parseArgs(argv) {
       opts.wasm = argv[++i];
     } else if (arg === "--threshold-ms") {
       opts.thresholdMs = Number.parseFloat(argv[++i]);
+    } else if (arg === "--json") {
+      opts.json = true;
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: node scripts/bench-latency.mjs [--n N] [--wasm PATH] [--threshold-ms MS]");
+      console.log(
+        "Usage: node scripts/bench-latency.mjs [--n N] [--wasm PATH] [--threshold-ms MS] [--json]",
+      );
       process.exit(0);
     } else {
       console.error(`error: unknown argument: ${arg}`);
@@ -62,7 +67,9 @@ function locateWasm(explicit) {
   }
   console.error("error: zen-shield WASM not found. Looked in:");
   for (const candidate of WASM_CANDIDATES) console.error(`  - ${candidate}`);
-  console.error("       Run ./scripts/package-shield.sh (or cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release) first.");
+  console.error(
+    "       Run ./scripts/package-shield.sh (or cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release) first.",
+  );
   process.exit(2);
 }
 
@@ -142,14 +149,26 @@ function checkedCall(payload) {
 }
 
 const BASE_NOW_MS = 1767225600000; // fixed epoch base for reproducibility
+// Full schema-3 config; older/newer core builds ignore unknown/missing keys via serde defaults.
 const CONFIG = {
   enabled: true,
-  heuristic_enabled: true,
-  lan_guard_enabled: true,
   url_cleaner_enabled: true,
-  referer_trim_enabled: true,
-  gpc_enabled: true,
+  url_strip_params: true,
+  url_unwrap_redirects: true,
+  heuristic_enabled: true,
+  heuristic_learn_cookies: true,
+  heuristic_learn_query_ids: true,
+  heuristic_learn_etags: true,
+  heuristic_learn_cname: true,
+  tracking_threshold: 3,
   strict_block_learned: false,
+  cookie_protection_enabled: true,
+  lan_guard_enabled: true,
+  lan_block_private_ips: true,
+  lan_block_dns_rebinding: true,
+  lan_block_cname_cloaking: true,
+  gpc_enabled: true,
+  referer_trim_enabled: true,
   allowlist_hosts: [],
   burn_on_close_hosts: [],
 };
@@ -157,10 +176,17 @@ const CONFIG = {
 checkedCall({ cmd: "init", config: CONFIG });
 
 const payloadBuilders = {
-  on_before_request: (i) => ({
+  on_before_request_clean_url: (i) => ({
     cmd: "on_before_request",
-    url: `https://www.google-analytics.com/collect?v=1&tid=UA-1&cid=k9f2m7x4q1z6w5n0b8v2&t=pageview&dl=https%3A%2F%2Fnews.example.com%2Farticle%2F${i % 7}`,
-    origin_url: "https://news.example.com/",
+    url: `https://shop.example.com/product/123?utm_source=newsletter&fbclid=xyz&color=blue&cid=k9f2m7x4q1z6w5n0b8v2&v=${i % 7}`,
+    origin_url: "https://news.example.com/article/7",
+    is_main_frame: false,
+    now_ms: BASE_NOW_MS + i * 10,
+  }),
+  on_before_request_plain: (i) => ({
+    cmd: "on_before_request",
+    url: `https://example.com/docs/index.html?page=${i % 13}`,
+    origin_url: "https://example.com/",
     is_main_frame: false,
     now_ms: BASE_NOW_MS + i * 10,
   }),
@@ -184,6 +210,32 @@ const payloadBuilders = {
       },
       { name: "Accept", value: "image/avif,image/webp,*/*;q=0.8" },
     ],
+    now_ms: BASE_NOW_MS + i * 10,
+  }),
+  on_headers_received: (i) => ({
+    cmd: "on_headers_received",
+    url: `https://tracker.example.net/pixel.gif?uid=${i % 3}`,
+    origin_url: "https://news.example.com/article/123",
+    headers: [
+      {
+        name: "Set-Cookie",
+        value: "uid=k9f2m7x4q1z6w5n0b8v2c9y4t7r3a8p1; Path=/; Max-Age=3600",
+      },
+      { name: "ETag", value: '"a1b2c3d4e5f6g7h8"' },
+      { name: "Content-Type", value: "image/gif" },
+    ],
+    now_ms: BASE_NOW_MS + i * 10,
+  }),
+  clean_url: () => ({
+    cmd: "clean_url",
+    url: "https://www.google.com/url?q=http%3A%2F%2Fclean.test%2Fpost%3Futm_source%3Dbad%26ok%3D1&sa=D",
+  }),
+  on_dns_resolved_rebinding: (i) => ({
+    cmd: "on_dns_resolved",
+    url: "http://rebind.example.com/",
+    origin_url: "https://news.example.com/",
+    resolved_ips: ["192.168.1.10"],
+    cname: null,
     now_ms: BASE_NOW_MS + i * 10,
   }),
 };
@@ -232,20 +284,53 @@ const overallAvg = allDurations.length
   : Number.NaN;
 
 const fmtUs = (ms) => (ms * 1000).toFixed(1);
+const roundUs = (ms) => Math.round(ms * 1000 * 100) / 100;
+
+const maxP95 = Math.max(...Object.values(results).map((r) => r.p95Ms));
+const thresholdFailed = !Number.isFinite(maxP95) || maxP95 >= opts.thresholdMs;
+
+if (opts.json) {
+  const jsonOut = {
+    meta: {
+      n: opts.n,
+      wasm_bytes: wasmBytes.length,
+      node: process.version,
+    },
+    cases: Object.entries(results).map(([name, r]) => ({
+      name,
+      avg_us: roundUs(r.avgMs),
+      p50_us: roundUs(r.p50Ms),
+      p95_us: roundUs(r.p95Ms),
+    })),
+  };
+  process.stdout.write(JSON.stringify(jsonOut) + "\n");
+  if (callErrors > 0) {
+    console.error(`FAIL: ${callErrors} WASM call error(s) detected:`);
+    for (const sample of errorSamples) console.error(`  - ${sample}`);
+    process.exit(1);
+  }
+  if (thresholdFailed) {
+    console.error(
+      `FAIL: p95 ${fmtUs(maxP95)} us exceeds sanity threshold ${fmtUs(opts.thresholdMs)} us (${opts.thresholdMs} ms)`,
+    );
+    process.exit(1);
+  }
+  process.exit(0);
+}
 
 console.log("zen-shield WASM roundtrip latency (shieldCallSync path)");
 console.log(`wasm: ${wasmPath} (${wasmBytes.length} bytes)`);
 console.log("");
 console.log(
-  `${"payload".padEnd(24)} ${"N".padStart(6)} ${"avg(us)".padStart(11)} ${"p50(us)".padStart(11)} ${"p95(us)".padStart(11)}`,
+  `${"case".padEnd(30)} ${"N".padStart(6)} ${"avg(us)".padStart(11)} ${"p50(us)".padStart(11)} ${"p95(us)".padStart(11)}`,
 );
 for (const [name, r] of Object.entries(results)) {
   console.log(
-    `${name.padEnd(24)} ${String(r.n).padStart(6)} ${fmtUs(r.avgMs).padStart(11)} ${fmtUs(r.p50Ms).padStart(11)} ${fmtUs(r.p95Ms).padStart(11)}`,
+    `${name.padEnd(30)} ${String(r.n).padStart(6)} ${fmtUs(r.avgMs).padStart(11)} ${fmtUs(r.p50Ms).padStart(11)} ${fmtUs(r.p95Ms).padStart(11)}`,
   );
 }
 console.log(
-  `${"overall".padEnd(24)} ${String(allDurations.length).padStart(6)} ${fmtUs(overallAvg).padStart(11)} ${fmtUs(percentile(allDurations, 0.5)).padStart(11)} ${fmtUs(percentile(allDurations, 0.95)).padStart(11)}`,
+  `${"overall".padEnd(30)} ${String(allDurations.length).padStart(6)} ${fmtUs(overallAvg).padStart(11)} ${fmtUs(percentile(allDurations, 0.5)).padStart(11)} ${fmtUs(percentile(allDurations, 0.95)).padStart(11)}`,
 );
 
 if (callErrors > 0) {
@@ -255,8 +340,7 @@ if (callErrors > 0) {
   process.exit(1);
 }
 
-const maxP95 = Math.max(...Object.values(results).map((r) => r.p95Ms));
-if (!Number.isFinite(maxP95) || maxP95 >= opts.thresholdMs) {
+if (thresholdFailed) {
   console.error("");
   console.error(
     `FAIL: p95 ${fmtUs(maxP95)} us exceeds sanity threshold ${fmtUs(opts.thresholdMs)} us (${opts.thresholdMs} ms)`,

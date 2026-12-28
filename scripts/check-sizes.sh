@@ -56,4 +56,16 @@ else
   fail=1
 fi
 
+for xpi in \
+  "$REPO_ROOT/extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi" \
+  "$REPO_ROOT/extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi"; do
+  if [[ -f "$xpi" ]]; then
+    xpi_size=$(stat -c %s "$xpi")
+    xpi_kib=$(awk -v b="$xpi_size" 'BEGIN { printf "%.1f", b / 1024 }')
+    echo "INFO XPI size: $(basename "$xpi") ${xpi_size} bytes (${xpi_kib} KiB)"
+  else
+    echo "INFO XPI size: $(basename "$xpi") not packaged yet"
+  fi
+done
+
 exit "$fail"

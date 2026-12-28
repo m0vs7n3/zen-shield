@@ -2,9 +2,9 @@
 """Headless smoke test: load built unsigned XPIs into a throwaway profile.
 
 Creates a temporary HOME + profile, sideloads the packaged zen-shield and
-zen-slim baseline XPIs (plus the zen-slim power companion with --power), writes
-the prefs required for local unsigned/experiment installs into user.js, launches
-the browser headless on about:blank for ~20 s, then verifies:
+zen-slim XPIs, writes the prefs required for local unsigned profile installs
+into user.js, launches the browser headless on about:blank for ~20 s, then
+verifies:
 
   * profile/extensions.json lists every expected addon id with active=true and
     no appDisabled/userDisabled/manifest errors;
@@ -29,8 +29,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SHIELD_ID = "zen-shield@neonbrowser.org"
-SLIM_BASELINE_ID = "zen-slim@neonbrowser.org"
-SLIM_POWER_ID = "zen-slim-power@neonbrowser.org"
+SLIM_ID = "zen-slim@neonbrowser.org"
 
 XPI_PATHS = {
     SHIELD_ID: REPO_ROOT
@@ -38,16 +37,11 @@ XPI_PATHS = {
     / "zen-shield-ext"
     / "dist"
     / f"{SHIELD_ID}.xpi",
-    SLIM_BASELINE_ID: REPO_ROOT
+    SLIM_ID: REPO_ROOT
     / "extensions"
     / "zen-slim-ext"
     / "dist"
-    / f"{SLIM_BASELINE_ID}.xpi",
-    SLIM_POWER_ID: REPO_ROOT
-    / "extensions"
-    / "zen-slim-power-ext"
-    / "dist"
-    / f"{SLIM_POWER_ID}.xpi",
+    / f"{SLIM_ID}.xpi",
 }
 
 BASE_PREFS = [
@@ -61,7 +55,6 @@ BASE_PREFS = [
     'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
     'user_pref("browser.startup.homepage", "about:blank");',
 ]
-POWER_PREF = 'user_pref("extensions.experiments.enabled", true);'
 
 
 def resolve_browser(requested: str) -> Path:
@@ -110,11 +103,8 @@ def terminate_group(proc: subprocess.Popen, timeout: float = 6.0) -> None:
         pass
 
 
-def write_user_js(profile: Path, power: bool) -> None:
-    prefs = list(BASE_PREFS)
-    if power:
-        prefs.append(POWER_PREF)
-    (profile / "user.js").write_text("\n".join(prefs) + "\n", encoding="utf-8")
+def write_user_js(profile: Path) -> None:
+    (profile / "user.js").write_text("\n".join(BASE_PREFS) + "\n", encoding="utf-8")
 
 
 def load_addons(extensions_json: Path) -> list[dict]:
@@ -130,13 +120,11 @@ def load_addons(extensions_json: Path) -> list[dict]:
 
 EXT_MARKERS = [
     SHIELD_ID,
-    SLIM_BASELINE_ID,
-    SLIM_POWER_ID,
+    SLIM_ID,
     "moz-extension://",
     "background.js",
     "wasm_bridge.js",
     "popup.js",
-    "zenslimengine",
     "zen-shield",
     "zen-slim",
 ]
@@ -183,11 +171,6 @@ def main(argv: list[str] | None = None) -> int:
         help="auto (zen-browser then firefox), zen-browser, firefox, or a browser path",
     )
     ap.add_argument(
-        "--power",
-        action="store_true",
-        help="Also load the zen-slim power companion XPI and expect it active",
-    )
-    ap.add_argument(
         "--wait",
         type=float,
         default=20.0,
@@ -201,17 +184,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     browser = resolve_browser(args.browser)
-    expected = [SHIELD_ID, SLIM_BASELINE_ID]
-    if args.power:
-        expected.append(SLIM_POWER_ID)
+    expected = [SHIELD_ID, SLIM_ID]
 
     for addon_id in expected:
         xpi = XPI_PATHS[addon_id]
         if not xpi.is_file():
             print(f"FAIL: missing packaged XPI for {addon_id}: {xpi}", file=sys.stderr)
             print(
-                "      Run ./scripts/package-shield.sh, ./scripts/package-slim.sh, "
-                "./scripts/package-slim-power.sh first.",
+                "      Run ./scripts/package-shield.sh and ./scripts/package-slim.sh first.",
                 file=sys.stderr,
             )
             return 1
@@ -226,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         ext_dir.mkdir(parents=True, exist_ok=True)
         for addon_id in expected:
             shutil.copy2(XPI_PATHS[addon_id], ext_dir / f"{addon_id}.xpi")
-        write_user_js(profile, power=args.power)
+        write_user_js(profile)
 
         env = os.environ.copy()
         env.update(

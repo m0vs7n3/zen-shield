@@ -6,7 +6,7 @@ Thank you for your interest in improving **zen-shield** and **zen-slim**!
 
 Requirements:
 - Rust (stable) with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
-- Python 3 (used by the `.xpi` packaging scripts, installer, smoke test, and benchmark harness)
+- Python 3 (used by the `.xpi` packaging scripts, smoke test, and benchmark harness)
 - Node.js >= 20.19 with npm (JS tests, ESLint, and the WASM latency benchmark)
 
 ```sh
@@ -34,96 +34,93 @@ npm run lint:ext
 
 # Package extensions
 bash scripts/package-shield.sh        # builds WASM, copies it, writes shield XPI
-bash scripts/package-slim.sh          # baseline slim (no experiment-apis)
+bash scripts/package-slim.sh          # pure WebExtension zen-slim XPI
 bash scripts/package-ext.sh           # backwards-compatible alias for package-slim.sh
-bash scripts/package-slim-power.sh    # power companion (with experiment-apis)
 
-# Size sanity budgets (WASM <= 230 KiB, zen-slim release binary <= 3 MiB)
+# Embed zen-slim (+ optional shield) into a Zen profile
+bash scripts/embed-zen-slim.sh --profile /path/to/profile
+
+# Size sanity budgets (WASM <= 230 KiB, zen-slim release binary <= 3 MiB; prints XPI sizes)
 bash scripts/check-sizes.sh
 
 # Script syntax checks
 bash -n scripts/*.sh
 python3 -m py_compile scripts/*.py
+node --check scripts/*.mjs
 
 # Reproducible WASM roundtrip latency (p50/p95; fails on call errors or p95 >= 5 ms)
 node scripts/bench-latency.mjs
+node scripts/bench-latency.mjs --n 500 --json
 
-# Headless smoke test with packaged shield + slim (+ power with --power)
+# Headless smoke test with packaged shield + slim XPIs
 python3 scripts/smoke-zen.py                 # auto-detects zen-browser, then firefox
 python3 scripts/smoke-zen.py --browser firefox   # needs ESR/Dev Edition/Nightly for unsigned sideloads
-python3 scripts/smoke-zen.py --power
 ```
 
 Release-channel Firefox ignores `xpinstall.signatures.required=false` and will not
 activate unsigned sideloaded XPIs; Zen and Firefox ESR/Developer Edition/Nightly do.
 CI uses Mozilla's Firefox ESR tarball for the `--browser firefox` smoke job.
 
-## Local Extension Install (Baseline vs Power)
+## Local Extension Install & Profile Embedding
 
 Zen (like Firefox release builds) blocks unsigned local add-ons unless the profile
-sets `user_pref("xpinstall.signatures.required", false);` (and for profile
-`sideloads`, `user_pref("extensions.autoDisableScopes", 0);`) and the browser is
+sets `user_pref("xpinstall.signatures.required", false);` and (for profile
+sideloads) `user_pref("extensions.autoDisableScopes", 0);`, then the browser is
 restarted. `about:debugging` temporary loading also works for ad-hoc testing.
 
-- **Baseline slim** (`zen-slim@neonbrowser.org`) is a pure WebExtension with only
-  `tabs`, `alarms`, `storage`. It works without experiment APIs.
-- **Shield** (`zen-shield@neonbrowser.org`) is also a pure WebExtension.
-- **Power companion** (`zen-slim-power@neonbrowser.org`) needs experiment APIs plus
-  `nativeMessaging`. Install it only as an explicit per-profile opt-in:
+- **Shield** (`zen-shield@neonbrowser.org`) is a pure WebExtension (Rust/WASM engine).
+- **Slim** (`zen-slim@neonbrowser.org`) is a pure WebExtension with only
+  `tabs`, `alarms`, and `storage` permissions.
+
+### Embedding zen-slim into a Zen profile
 
 ```sh
 cargo build --release --bin zen-slim
-bash scripts/package-slim-power.sh
+bash scripts/package-slim.sh
 
-# Dry refusal unless --yes is passed; prints the security warning first.
-python3 scripts/zen-slim-power.py install --yes --profile-dir /path/to/profile
+# Shortcut wrapper: builds the release CLI / slim XPI if missing, then forwards args.
+bash scripts/embed-zen-slim.sh [--profile PATH] [--preset balanced|aggressive] \
+  [--with-shield] [--xpi PATH] [--shield-xpi PATH] [--dry-run]
 
-# Inspect what is installed for that profile/prefs
-python3 scripts/zen-slim-power.py status --profile-dir /path/to/profile
+# Equivalent direct invocation:
+./target/release/zen-slim embed [--profile PATH] [--preset balanced|aggressive] \
+  [--with-shield] [--xpi PATH] [--shield-xpi PATH] [--dry-run]
 
-# Remove everything install added (only its marked user.js block is removed)
-python3 scripts/zen-slim-power.py uninstall --profile-dir /path/to/profile
+# Remove the managed block and copied XPI(s) later
+./target/release/zen-slim revert [--profile PATH]
 ```
 
-Power-mode install is idempotent and touches only:
-1. `<libexec-dir>/zen-slim-host` (copied from `--binary`, default
-   `target/release/zen-slim`, `chmod 755`; `--libexec-dir` defaults to
-   `~/.local/libexec`)
-2. `<host-dir>/zen_slim_host.json` (absolute host path, `type: "stdio"`,
-   `allowed_extensions: ["zen-slim-power@neonbrowser.org"]`; `--host-dir` defaults
-   to `~/.mozilla/native-messaging-hosts`)
-3. `<profile>/extensions/zen-slim-power@neonbrowser.org.xpi`
-4. A marked block appended to `<profile>/user.js` only if not already present
-   (existing managed blocks are upgraded in place; failed installs roll back):
+`embed` writes/updates a marked managed block in the profile's `user.js` (memory
+preset prefs plus `xpinstall.signatures.required=false` and
+`extensions.autoDisableScopes=0` when an extension is embedded), copies the
+zen-slim XPI into `<profile>/extensions/`, and with `--with-shield` also copies
+the zen-shield XPI and applies native privacy prefs. Restart Zen after embedding
+or reverting. `revert` removes only the managed block (preserving unrelated user
+edits) and the copied XPI(s).
 
-   ```js
-   // >>> zen-slim-power managed begin
-   user_pref("extensions.experiments.enabled", true);
-   user_pref("xpinstall.signatures.required", false);
-   user_pref("extensions.autoDisableScopes", 0);
-   // <<< zen-slim-power managed end
-   ```
-
-`--profile-dir` is always required (no auto-detection, so the default profile is
-never edited silently). `--xpi`, `--binary`, `--host-dir`, `--libexec-dir`, and
-`--home` (test override for default dirs) are available. The installer prints a
-security warning: these prefs weaken add-on signature enforcement and enable
-profile sideloads for the whole profile, and the host exposes memory
-statistics/pressure signals only (never URLs, titles, or page content). Restart
-the browser after install **or** uninstall.
+Profile discovery order: `--profile PATH`; else `ZEN_PROFILE_DIR`; else the first
+existing `profiles.ini` among `~/.config/zen/profiles.ini`,
+`~/.var/app/app.zen_browser.zen/.config/zen/profiles.ini`, and
+`~/snap/zen-browser/current/.config/zen/profiles.ini` (prefers the `Default=1`
+profile or first with `prefs.js`). Use `--dry-run` to inspect planned changes.
 
 ## Benchmarks
 
 - `node scripts/bench-latency.mjs` measures the sync `shieldCallSync` WASM roundtrip
-  for `on_before_request` and `on_before_send_headers` JSON payloads (N, avg, p50,
-  p95 in µs). It fails on any non-ok/malformed WASM response and uses a generous
-  5 ms p95 sanity threshold so CI does not depend on machine-specific µs numbers.
-- `python3 scripts/benchmark-zen.py` runs local stock-vs-configured Zen scenarios
-  (long-running; uses local HTTP/proxy labs, never port 8080). The `opt` profile is
-  prepared with a temp `HOME` and temp `--host-manifest-dir`, so it never mutates
-  your real `$HOME` or native-messaging host dir. Both arms use identical settle and
-  CPU measurement windows; results are synthetic local observations, not a general
-  performance guarantee.
+  over six cases: `on_before_request` (tracking URL clean), `on_before_request`
+  (plain allow), `on_before_send_headers`, `on_headers_received`, `clean_url`, and
+  `on_dns_resolved` (rebinding block), reporting N, avg, p50, p95 in µs. `--json`
+  prints `{meta:{n,wasm_bytes,node},cases:[{name,avg_us,p50_us,p95_us}]}` to stdout.
+  It fails on any non-ok/malformed WASM response and uses a generous 5 ms p95
+  sanity threshold so CI does not depend on machine-specific µs numbers.
+- `python3 scripts/benchmark-zen.py` runs local stock-vs-slim-embedded Zen scenarios
+  (long-running; local HTTP/proxy labs, never port 8080). The slim arm uses
+  `zen-slim embed --profile <temp> --preset balanced --xpi <slim xpi>` on a
+  temporary profile with an isolated temp `HOME`, so it never mutates your real
+  `$HOME` or profile. Both arms use identical settle/CPU measurement windows; pass
+  `--json-out PATH` for structured results
+  `{meta, scenarios:{name:{stock:{...},slim:{...}}}}`. Results are synthetic local
+  observations, not a general performance guarantee.
 
 ## Guidelines
 

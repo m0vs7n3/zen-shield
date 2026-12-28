@@ -12,7 +12,7 @@
     "lint": "eslint extensions tests/js scripts/*.mjs",
     "lint:ext": "npm run lint:ext:shield && npm run lint:ext:slim",
     "lint:ext:shield": "web-ext lint --source-dir extensions/zen-shield-ext --ignore-files dist/** zen_shield.wasm",
-    "lint:ext:slim": "web-ext lint --source-dir extensions/zen-slim-ext --ignore-files dist/** experiment-apis/**",
+    "lint:ext:slim": "web-ext lint --source-dir extensions/zen-slim-ext --ignore-files dist/**",
     "test": "node --test tests/js/*.test.mjs"
   },
   "devDependencies": {

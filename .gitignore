@@ -9,6 +9,5 @@
 /tmp-bench-*
 /node_modules
 /extensions/zen-slim-ext/dist
-/extensions/zen-slim-power-ext/dist
 /extensions/zen-shield-ext/dist
 /extensions/zen-shield-ext/zen_shield.wasm

@@ -78,7 +78,6 @@ jobs:
         run: |
           bash scripts/package-shield.sh
           bash scripts/package-ext.sh
-          bash scripts/package-slim-power.sh
 
       - name: Syntax-check shell and Python scripts
         run: |
@@ -95,7 +94,6 @@ jobs:
           path: |
             extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
             extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi
-            extensions/zen-slim-power-ext/dist/zen-slim-power@neonbrowser.org.xpi
           if-no-files-found: error
 
   smoke:

@@ -25,7 +25,7 @@ done
 
 if grep -q '"experiment_apis"' "$EXT_DIR/manifest.json"; then
   echo "error: baseline zen-slim manifest must not declare experiment_apis: $EXT_DIR/manifest.json" >&2
-  echo "       (privileged APIs belong in extensions/zen-slim-power-ext)" >&2
+  echo "       (zen-slim is a pure WebExtension with tabs/alarms/storage permissions)" >&2
   exit 1
 fi
 
