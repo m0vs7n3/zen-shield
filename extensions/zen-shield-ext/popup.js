@@ -19,42 +19,70 @@
     block: "Block: block all requests to this domain",
   };
 
-  const TOGGLES = [
-    {
-      key: "enabled",
-      label: "Protection enabled",
-      hint: "Master switch for Zen Shield",
+  const DEFAULT_CONFIG = {
+    enabled: true,
+    url_cleaner_enabled: true,
+    url_strip_params: true,
+    url_unwrap_redirects: true,
+    heuristic_enabled: true,
+    heuristic_learn_cookies: true,
+    heuristic_learn_query_ids: true,
+    heuristic_learn_etags: true,
+    heuristic_learn_cname: true,
+    tracking_threshold: 3,
+    strict_block_learned: false,
+    cookie_protection_enabled: true,
+    lan_guard_enabled: true,
+    lan_block_private_ips: true,
+    lan_block_dns_rebinding: true,
+    lan_block_cname_cloaking: true,
+    dns_timeout_ms: 25,
+    gpc_enabled: true,
+    referer_trim_enabled: true,
+    allowlist_hosts: [],
+    burn_on_close_hosts: [],
+  };
+
+  const GROUPS = {
+    protection: { noteId: "note-protection", parentKey: null, parentLabel: "" },
+    url: {
+      noteId: "note-url",
+      parentKey: "url_cleaner_enabled",
+      parentLabel: "Clean URLs",
     },
-    {
-      key: "heuristic_enabled",
-      label: "Learn new trackers",
-      hint: "Adaptive tracker learner for cookies, etags and query IDs",
+    tracker: {
+      noteId: "note-tracker",
+      parentKey: "heuristic_enabled",
+      parentLabel: "Learn new trackers",
     },
-    {
-      key: "lan_guard_enabled",
-      label: "LAN & DNS guard",
-      hint: "Block private-network and DNS-rebinding requests",
+    lan: {
+      noteId: "note-lan",
+      parentKey: "lan_guard_enabled",
+      parentLabel: "LAN & DNS guard",
     },
-    {
-      key: "url_cleaner_enabled",
-      label: "Clean URLs",
-      hint: "Strip tracking parameters and unwrap redirects",
-    },
-    {
-      key: "referer_trim_enabled",
-      label: "Trim cross-site referrer",
-      hint: "Send only the origin to other sites",
-    },
-    {
-      key: "gpc_enabled",
-      label: "Send Global Privacy Control",
-      hint: "Ask sites not to sell or share your data",
-    },
-    {
-      key: "strict_block_learned",
-      label: "Strictly block learned trackers",
-      hint: "Treat learned trackers as blocked everywhere",
-    },
+    headers: { noteId: "note-headers", parentKey: null, parentLabel: "" },
+  };
+
+  const CONTROL_DEFS = [
+    { key: "enabled", group: "protection", kind: "toggle" },
+    { key: "url_cleaner_enabled", group: "url", kind: "toggle" },
+    { key: "url_strip_params", group: "url", kind: "toggle", parent: "url_cleaner_enabled" },
+    { key: "url_unwrap_redirects", group: "url", kind: "toggle", parent: "url_cleaner_enabled" },
+    { key: "heuristic_enabled", group: "tracker", kind: "toggle" },
+    { key: "heuristic_learn_cookies", group: "tracker", kind: "toggle", parent: "heuristic_enabled" },
+    { key: "heuristic_learn_query_ids", group: "tracker", kind: "toggle", parent: "heuristic_enabled" },
+    { key: "heuristic_learn_etags", group: "tracker", kind: "toggle", parent: "heuristic_enabled" },
+    { key: "heuristic_learn_cname", group: "tracker", kind: "toggle", parent: "heuristic_enabled" },
+    { key: "tracking_threshold", group: "tracker", kind: "select", parent: "heuristic_enabled" },
+    { key: "strict_block_learned", group: "tracker", kind: "toggle" },
+    { key: "cookie_protection_enabled", group: "tracker", kind: "toggle" },
+    { key: "lan_guard_enabled", group: "lan", kind: "toggle" },
+    { key: "lan_block_private_ips", group: "lan", kind: "toggle", parent: "lan_guard_enabled" },
+    { key: "lan_block_dns_rebinding", group: "lan", kind: "toggle", parent: "lan_guard_enabled" },
+    { key: "lan_block_cname_cloaking", group: "lan", kind: "toggle", parent: "lan_guard_enabled" },
+    { key: "dns_timeout_ms", group: "lan", kind: "number", parent: "lan_guard_enabled" },
+    { key: "gpc_enabled", group: "headers", kind: "toggle" },
+    { key: "referer_trim_enabled", group: "headers", kind: "toggle" },
   ];
 
   const FRIENDLY_ERRORS = {
@@ -65,10 +93,11 @@
     invalid_domain: "That domain can't be changed.",
     invalid_state: "That rule can't be applied.",
     invalid_config: "That setting couldn't be saved.",
+    storage_failed: "That setting couldn't be saved.",
+    config_failed: "That setting couldn't be saved.",
     wipe_failed: "Couldn't clear site data. Try again.",
     clear_failed: "Couldn't clear the cache. Try again.",
     site_failed: "That site action failed. Try again.",
-    config_failed: "That setting couldn't be saved.",
     timeout: "Shield took too long to respond. Try again.",
     busy: "Shield is busy. Try again.",
     transport: "Shield isn't responding. Try again.",
@@ -77,24 +106,39 @@
 
   let state = null;
   let initialized = false;
+  let activeTab = "overview";
   let wipeConfirmOpen = false;
+  let resetConfirmOpen = false;
   let pendingRender = false;
   let refreshTimer = null;
   let toastTimer = null;
   let lastSiteKey = "";
   let renderedDomainsKey = "";
 
-  const toggleInputs = new Map();
   const domainRefs = new Map();
-  const toggleSeq = Object.create(null);
+  const keySeq = Object.create(null);
   const domainSeq = new Map();
   let burnSeq = 0;
-  const busy = { pause: false, wipe: false, cache: false, retry: false };
+  const busy = { pause: false, wipe: false, cache: false, retry: false, reset: false };
 
   function $(id) {
     return typeof document !== "undefined" && document.getElementById
       ? document.getElementById(id)
       : null;
+  }
+
+  function clampInt(value, min, max, fallback) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(num)));
+  }
+
+  function parseIntegerInRange(raw, min, max) {
+    const text = String(raw == null ? "" : raw).trim();
+    if (!/^-?\d+$/.test(text)) return null;
+    const num = Number(text);
+    if (!Number.isInteger(num) || num < min || num > max) return null;
+    return num;
   }
 
   function normalizeStringList(list) {
@@ -115,12 +159,24 @@
     return {
       ...src,
       enabled: src.enabled !== false,
-      heuristic_enabled: src.heuristic_enabled !== false,
-      lan_guard_enabled: src.lan_guard_enabled !== false,
       url_cleaner_enabled: src.url_cleaner_enabled !== false,
-      referer_trim_enabled: src.referer_trim_enabled !== false,
-      gpc_enabled: src.gpc_enabled !== false,
+      url_strip_params: src.url_strip_params !== false,
+      url_unwrap_redirects: src.url_unwrap_redirects !== false,
+      heuristic_enabled: src.heuristic_enabled !== false,
+      heuristic_learn_cookies: src.heuristic_learn_cookies !== false,
+      heuristic_learn_query_ids: src.heuristic_learn_query_ids !== false,
+      heuristic_learn_etags: src.heuristic_learn_etags !== false,
+      heuristic_learn_cname: src.heuristic_learn_cname !== false,
+      tracking_threshold: clampInt(src.tracking_threshold, 2, 5, DEFAULT_CONFIG.tracking_threshold),
       strict_block_learned: src.strict_block_learned === true,
+      cookie_protection_enabled: src.cookie_protection_enabled !== false,
+      lan_guard_enabled: src.lan_guard_enabled !== false,
+      lan_block_private_ips: src.lan_block_private_ips !== false,
+      lan_block_dns_rebinding: src.lan_block_dns_rebinding !== false,
+      lan_block_cname_cloaking: src.lan_block_cname_cloaking !== false,
+      dns_timeout_ms: clampInt(src.dns_timeout_ms, 10, 250, DEFAULT_CONFIG.dns_timeout_ms),
+      gpc_enabled: src.gpc_enabled !== false,
+      referer_trim_enabled: src.referer_trim_enabled !== false,
       allowlist_hosts: normalizeStringList(src.allowlist_hosts),
       burn_on_close_hosts: normalizeStringList(src.burn_on_close_hosts),
     };
@@ -256,6 +312,27 @@
 
   function wipeConfirmCopy(host) {
     return `Clear cookies and storage for ${host}? You'll be signed out.`;
+  }
+
+  function controlState(def, cfg) {
+    if (def.key === "enabled") {
+      return { disabled: false, reason: "", noteId: "" };
+    }
+    if (!cfg.enabled) {
+      return {
+        disabled: true,
+        reason: "Turn on Protection enabled to change this setting.",
+        noteId: GROUPS[def.group].noteId,
+      };
+    }
+    if (def.parent && !cfg[def.parent]) {
+      return {
+        disabled: true,
+        reason: `Turn on ${GROUPS[def.group].parentLabel} to change this setting.`,
+        noteId: GROUPS[def.group].noteId,
+      };
+    }
+    return { disabled: false, reason: "", noteId: "" };
   }
 
   async function call(msg) {
@@ -407,6 +484,12 @@
     }
   }
 
+  function setAriaDisabled(el, disabled) {
+    if (!el) return;
+    if (disabled) el.setAttribute("aria-disabled", "true");
+    else el.removeAttribute("aria-disabled");
+  }
+
   function renderStatus(st) {
     const info = statusInfo(st);
     const pill = $("status-pill");
@@ -418,9 +501,8 @@
     if (cacheBtn) {
       const hasData = Boolean(st && st.hasData);
       cacheBtn.disabled = !hasData;
-      cacheBtn.title = hasData
-        ? "Clear browser cache and reload the active tab"
-        : "Starting…";
+      setAriaDisabled(cacheBtn, !hasData);
+      cacheBtn.title = hasData ? "Clear cache & reload" : "Starting…";
       if (busy.cache) cacheBtn.setAttribute("aria-busy", "true");
       else cacheBtn.removeAttribute("aria-busy");
     }
@@ -440,6 +522,23 @@
     if (banner) banner.hidden = !unavailable;
     const detail = $("error-detail");
     if (detail && unavailable) detail.textContent = st.error;
+  }
+
+  function renderTabs() {
+    const tabs = [
+      ["overview", "tab-overview", "panel-overview"],
+      ["settings", "tab-settings", "panel-settings"],
+    ];
+    for (const [name, btnId, panelId] of tabs) {
+      const selected = activeTab === name;
+      const btn = $(btnId);
+      const panel = $(panelId);
+      if (btn) {
+        btn.setAttribute("aria-selected", selected ? "true" : "false");
+        btn.tabIndex = selected ? 0 : -1;
+      }
+      if (panel) panel.hidden = !selected;
+    }
   }
 
   function renderSite(st) {
@@ -470,6 +569,7 @@
         ? "Resume on this site"
         : "Pause on this site";
       pauseBtn.disabled = !canSite;
+      setAriaDisabled(pauseBtn, !canSite);
       if (canSite) {
         pauseBtn.title = st.paused
           ? `Resume shield on ${st.host}`
@@ -488,6 +588,7 @@
     if (wipeBtn) {
       wipeBtn.hidden = showConfirm;
       wipeBtn.disabled = !canSite;
+      setAriaDisabled(wipeBtn, !canSite);
       if (canSite) {
         wipeBtn.title = `Clear cookies and storage for ${st.host}`;
         wipeBtn.removeAttribute("aria-describedby");
@@ -513,6 +614,7 @@
     if (burn) {
       burn.checked = Boolean(canSite && st.burnOnClose);
       burn.disabled = !canSite;
+      setAriaDisabled(burn, !canSite);
       const reason = canSite
         ? st.burnOnClose
           ? `Stop clearing data when ${st.host} closes`
@@ -545,14 +647,122 @@
     }
   }
 
-  function renderToggles(st) {
-    for (const def of TOGGLES) {
-      const input = toggleInputs.get(def.key) || $("toggle-" + def.key);
-      if (!input) continue;
-      const checked = Boolean(st.config[def.key]);
-      if (input.checked !== checked) input.checked = checked;
-      input.disabled = false;
+  function renderGroupNotes(cfg) {
+    const notes = [
+      [
+        "note-protection",
+        !cfg.enabled,
+        "Protection is off. Other settings are locked until you turn it back on.",
+      ],
+      [
+        "note-url",
+        !cfg.enabled || !cfg.url_cleaner_enabled,
+        !cfg.enabled
+          ? "Turn on Protection enabled to change URL cleaning settings."
+          : "Turn on Clean URLs to change these options.",
+      ],
+      [
+        "note-tracker",
+        !cfg.enabled || !cfg.heuristic_enabled,
+        !cfg.enabled
+          ? "Turn on Protection enabled to change tracker settings."
+          : "Turn on Learn new trackers to change learning options.",
+      ],
+      [
+        "note-lan",
+        !cfg.enabled || !cfg.lan_guard_enabled,
+        !cfg.enabled
+          ? "Turn on Protection enabled to change LAN & DNS settings."
+          : "Turn on LAN & DNS guard to change these options.",
+      ],
+      [
+        "note-headers",
+        !cfg.enabled,
+        "Turn on Protection enabled to change header settings.",
+      ],
+    ];
+    for (const [id, show, text] of notes) {
+      const el = $(id);
+      if (!el) continue;
+      el.hidden = !show;
+      if (show) el.textContent = text;
     }
+  }
+
+  function renderSettings(st) {
+    const cfg = st.config;
+    for (const def of CONTROL_DEFS) {
+      const info = controlState(def, cfg);
+      const noteId = GROUPS[def.group].noteId;
+      const hintId = "hint-" + def.key;
+      if (def.kind === "toggle") {
+        const input = $("toggle-" + def.key);
+        if (!input) continue;
+        const checked = Boolean(cfg[def.key]);
+        if (input.checked !== checked) input.checked = checked;
+        input.disabled = info.disabled;
+        setAriaDisabled(input, info.disabled);
+        input.setAttribute(
+          "aria-describedby",
+          info.disabled ? hintId + " " + noteId : hintId
+        );
+        input.title = info.disabled ? info.reason : "";
+        const row =
+          typeof input.closest === "function"
+            ? input.closest(".toggle-row")
+            : null;
+        if (row) {
+          if (row.classList) row.classList.toggle("is-disabled", info.disabled);
+          row.title = info.disabled ? info.reason : "";
+        }
+      } else if (def.kind === "select") {
+        const sel = $("select-" + def.key);
+        if (!sel) continue;
+        const val = String(cfg[def.key]);
+        if (String(sel.value) !== val) sel.value = val;
+        sel.disabled = info.disabled;
+        setAriaDisabled(sel, info.disabled);
+        sel.title = info.disabled ? info.reason : "";
+        sel.setAttribute(
+          "aria-describedby",
+          info.disabled ? hintId + " " + noteId : hintId
+        );
+        const row =
+          typeof sel.closest === "function" ? sel.closest(".field-row") : null;
+        if (row && row.classList) {
+          row.classList.toggle("is-disabled", info.disabled);
+        }
+      } else if (def.kind === "number") {
+        const input = $("input-" + def.key);
+        if (!input) continue;
+        const val = String(cfg[def.key]);
+        if (String(input.value) !== val) input.value = val;
+        input.disabled = info.disabled;
+        setAriaDisabled(input, info.disabled);
+        input.title = info.disabled ? info.reason : "";
+        input.setAttribute(
+          "aria-describedby",
+          info.disabled ? hintId + " " + noteId : hintId
+        );
+        const row =
+          typeof input.closest === "function"
+            ? input.closest(".field-row")
+            : null;
+        if (row && row.classList) {
+          row.classList.toggle("is-disabled", info.disabled);
+        }
+      }
+    }
+    renderGroupNotes(cfg);
+
+    const resetBtn = $("reset-config-btn");
+    const resetConfirm = $("reset-confirm");
+    if (resetBtn) resetBtn.hidden = resetConfirmOpen;
+    if (resetConfirm) resetConfirm.hidden = !resetConfirmOpen;
+    const resetCancel = $("reset-cancel-btn");
+    if (resetCancel) resetCancel.disabled = !resetConfirmOpen;
+    const resetOk = $("reset-confirm-btn");
+    if (resetOk) resetOk.disabled = !resetConfirmOpen;
   }
 
   function buildDomainRows(list, sorted) {
@@ -644,6 +854,7 @@
         const pressed = d.state === stateName;
         btn.setAttribute("aria-pressed", pressed ? "true" : "false");
         btn.disabled = !st.ready;
+        setAriaDisabled(btn, !st.ready);
         if (!st.ready) {
           btn.title = "Protection unavailable — retry to change rules";
           btn.setAttribute("aria-describedby", "retry-btn");
@@ -688,11 +899,12 @@
     renderStatus(st);
     renderErrorBanner(st);
     renderLoading(st);
+    renderTabs();
     if (st && st.hasData) {
       renderSite(st);
       renderStats(st);
-      renderToggles(st);
       renderDomains(st);
+      renderSettings(st);
     }
 
     restoreOpenDetails(openDetails);
@@ -743,38 +955,89 @@
     render(state, { force: true, restoreFocus: false });
   }
 
-  async function onToggleChange(key, input) {
-    if (!state || !state.hasData) {
-      input.checked = Boolean(state && state.config && state.config[key]);
-      return;
+  async function updateConfigKey(key, next) {
+    if (!state || !state.hasData) return false;
+    const prev = state.config[key];
+    if (prev === next) {
+      render(state, { force: true });
+      return false;
     }
-    const prev = Boolean(state.config[key]);
-    const next = Boolean(input.checked);
-    const seq = (toggleSeq[key] || 0) + 1;
-    toggleSeq[key] = seq;
+    const seq = (keySeq[key] || 0) + 1;
+    keySeq[key] = seq;
     state.config = Object.assign({}, state.config, { [key]: next });
+    render(state, { force: true });
 
     const res = await call({ type: "updateConfig", patch: { [key]: next } });
-    if (toggleSeq[key] !== seq) return;
+    if (keySeq[key] !== seq) return false;
     if (!res.ok) {
       if (state && state.hasData) {
         state.config = Object.assign({}, state.config, { [key]: prev });
       }
       render(state, { force: true });
       toast(friendlyError(res.error), "error");
-      return;
+      return false;
     }
-    if (res.data && res.data.config) {
-      state = Object.assign({}, state, {
-        config: normalizeConfig(res.data.config),
-        ...(typeof res.data.burnOnClose === "boolean"
-          ? { burnOnClose: res.data.burnOnClose }
-          : {}),
-      });
+    if (res.data && res.data.config && state && state.hasData) {
+      const cfg = normalizeConfig(res.data.config);
+      state = Object.assign({}, state, { config: cfg });
+      if (typeof res.data.paused === "boolean") state.paused = res.data.paused;
+      else if (state.isHttp && state.host) {
+        state.paused = hostMatches(state.host, cfg.allowlist_hosts);
+      }
+      if (typeof res.data.burnOnClose === "boolean") {
+        state.burnOnClose = res.data.burnOnClose;
+      } else if (state.isHttp && state.host) {
+        state.burnOnClose = hostMatches(state.host, cfg.burn_on_close_hosts);
+      }
     }
     render(state, { force: true });
     toast("Setting saved");
     refresh({ force: true });
+    return true;
+  }
+
+  function onToggleChange(key, input) {
+    if (!state || !state.hasData) {
+      render(state, { force: true });
+      return;
+    }
+    updateConfigKey(key, Boolean(input.checked));
+  }
+
+  function onThresholdChange(select) {
+    if (!state || !state.hasData) {
+      render(state, { force: true });
+      return;
+    }
+    const next = parseIntegerInRange(select.value, 2, 5);
+    if (next === null) {
+      render(state, { force: true });
+      toast("Choose between 2 and 5 sites.", "error");
+      return;
+    }
+    if (next === state.config.tracking_threshold) {
+      render(state, { force: true });
+      return;
+    }
+    updateConfigKey("tracking_threshold", next);
+  }
+
+  function onDnsTimeoutChange(input) {
+    if (!state || !state.hasData) {
+      render(state, { force: true });
+      return;
+    }
+    const next = parseIntegerInRange(input.value, 10, 250);
+    if (next === null) {
+      render(state, { force: true });
+      toast("Enter a whole number from 10 to 250 ms.", "error");
+      return;
+    }
+    if (next === state.config.dns_timeout_ms) {
+      render(state, { force: true });
+      return;
+    }
+    updateConfigKey("dns_timeout_ms", next);
   }
 
   async function onDomainOverride(domain, nextState) {
@@ -848,6 +1111,7 @@
       burn_on_close_hosts: nextList,
     });
     state.burnOnClose = nextOn;
+    render(state, { force: true });
 
     const res = await call({
       type: "updateConfig",
@@ -865,7 +1129,7 @@
       toast(friendlyError(res.error), "error");
       return;
     }
-    if (res.data && res.data.config) {
+    if (res.data && res.data.config && state && state.hasData) {
       const cfg = normalizeConfig(res.data.config);
       state = Object.assign({}, state, {
         config: cfg,
@@ -879,6 +1143,43 @@
         : `Burn on close disabled for ${host}`
     );
     refresh({ force: true });
+  }
+
+  function setActiveTab(tab) {
+    const next = tab === "settings" ? "settings" : "overview";
+    if (activeTab !== next) {
+      activeTab = next;
+      wipeConfirmOpen = false;
+      resetConfirmOpen = false;
+      if (state && state.hasData) {
+        render(state, { force: true, restoreFocus: false });
+      } else {
+        renderTabs();
+      }
+    } else {
+      renderTabs();
+    }
+  }
+
+  function onTabKeydown(e) {
+    if (!e) return;
+    const key = e.key;
+    if (
+      key !== "ArrowLeft" &&
+      key !== "ArrowRight" &&
+      key !== "ArrowUp" &&
+      key !== "ArrowDown" &&
+      key !== "Home" &&
+      key !== "End"
+    ) {
+      return;
+    }
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    let next = activeTab === "overview" ? "settings" : "overview";
+    if (key === "Home") next = "overview";
+    else if (key === "End") next = "settings";
+    setActiveTab(next);
+    focusElement($(next === "overview" ? "tab-overview" : "tab-settings"));
   }
 
   function openWipeConfirm() {
@@ -932,6 +1233,51 @@
     toast("Cache cleared and tab reloaded");
   }
 
+  function openResetConfirm() {
+    if (busy.reset) return;
+    resetConfirmOpen = true;
+    render(state, { force: true, restoreFocus: false });
+    focusElement($("reset-cancel-btn"));
+  }
+
+  function cancelResetConfirm() {
+    if (!resetConfirmOpen) return;
+    resetConfirmOpen = false;
+    render(state, { force: true, restoreFocus: false });
+    const btn = $("reset-config-btn");
+    if (btn && !btn.hidden) focusElement(btn);
+  }
+
+  async function confirmReset() {
+    if (busy.reset) return;
+    busy.reset = true;
+    const res = await call({ type: "resetConfig" });
+    busy.reset = false;
+    resetConfirmOpen = false;
+    if (!res.ok) {
+      render(state, { force: true, restoreFocus: false });
+      const btn = $("reset-config-btn");
+      if (btn && !btn.hidden) focusElement(btn);
+      toast(friendlyError(res.error), "error");
+      return;
+    }
+    if (state && state.hasData) {
+      if (res.data && res.data.config) {
+        const cfg = normalizeConfig(res.data.config);
+        state = Object.assign({}, state, { config: cfg });
+        if (state.isHttp && state.host) {
+          state.paused = hostMatches(state.host, cfg.allowlist_hosts);
+          state.burnOnClose = hostMatches(state.host, cfg.burn_on_close_hosts);
+        }
+      }
+    }
+    render(state, { force: true, restoreFocus: false });
+    const btn = $("reset-config-btn");
+    if (btn && !btn.hidden) focusElement(btn);
+    toast("Settings reset to defaults");
+    refresh({ force: true });
+  }
+
   async function onRetry() {
     if (busy.retry) return;
     busy.retry = true;
@@ -955,53 +1301,35 @@
     else toast("Still starting…", "info");
   }
 
-  function buildToggles() {
-    const container = $("protection-toggles");
-    if (!container || typeof document === "undefined") return;
-    container.textContent = "";
-    toggleInputs.clear();
-    for (const def of TOGGLES) {
-      const row = document.createElement("label");
-      row.className =
-        "toggle-row" + (def.key === "enabled" ? " toggle-master" : "");
-      row.setAttribute("data-toggle-row", def.key);
-
-      const text = document.createElement("span");
-      text.className = "toggle-text";
-      const label = document.createElement("span");
-      label.className = "toggle-label";
-      label.textContent = def.label;
-      const hint = document.createElement("span");
-      hint.className = "toggle-hint";
-      hint.id = "hint-" + def.key;
-      hint.textContent = def.hint;
-      text.appendChild(label);
-      text.appendChild(hint);
-
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.className = "toggle";
-      input.id = "toggle-" + def.key;
-      input.setAttribute("data-config-key", def.key);
-      input.setAttribute("data-fk", "toggle:" + def.key);
-      input.setAttribute("aria-describedby", hint.id);
-      input.addEventListener("change", () => {
-        onToggleChange(def.key, input);
-      });
-
-      const track = document.createElement("span");
-      track.className = "track";
-      track.setAttribute("aria-hidden", "true");
-
-      row.appendChild(text);
-      row.appendChild(input);
-      row.appendChild(track);
-      container.appendChild(row);
-      toggleInputs.set(def.key, input);
-    }
-  }
-
   function bindUi() {
+    const tabOverview = $("tab-overview");
+    if (tabOverview) {
+      tabOverview.addEventListener("click", () => setActiveTab("overview"));
+      tabOverview.addEventListener("keydown", onTabKeydown);
+    }
+    const tabSettings = $("tab-settings");
+    if (tabSettings) {
+      tabSettings.addEventListener("click", () => setActiveTab("settings"));
+      tabSettings.addEventListener("keydown", onTabKeydown);
+    }
+
+    for (const def of CONTROL_DEFS) {
+      if (def.kind === "toggle") {
+        const input = $("toggle-" + def.key);
+        if (input) {
+          input.addEventListener("change", () => onToggleChange(def.key, input));
+        }
+      } else if (def.kind === "select") {
+        const sel = $("select-" + def.key);
+        if (sel) sel.addEventListener("change", () => onThresholdChange(sel));
+      } else if (def.kind === "number") {
+        const input = $("input-" + def.key);
+        if (input) {
+          input.addEventListener("change", () => onDnsTimeoutChange(input));
+        }
+      }
+    }
+
     const pauseBtn = $("pause-btn");
     if (pauseBtn) pauseBtn.addEventListener("click", onPauseClick);
 
@@ -1013,6 +1341,15 @@
 
     const confirmBtn = $("wipe-confirm-btn");
     if (confirmBtn) confirmBtn.addEventListener("click", confirmWipe);
+
+    const resetBtn = $("reset-config-btn");
+    if (resetBtn) resetBtn.addEventListener("click", openResetConfirm);
+
+    const resetCancelBtn = $("reset-cancel-btn");
+    if (resetCancelBtn) resetCancelBtn.addEventListener("click", cancelResetConfirm);
+
+    const resetConfirmBtn = $("reset-confirm-btn");
+    if (resetConfirmBtn) resetConfirmBtn.addEventListener("click", confirmReset);
 
     const burn = $("burn-toggle");
     if (burn) {
@@ -1030,8 +1367,9 @@
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("keydown", (e) => {
         if (!e) return;
-        if ((e.key === "Escape" || e.key === "Esc") && wipeConfirmOpen) {
-          cancelWipeConfirm();
+        if (e.key === "Escape" || e.key === "Esc") {
+          if (wipeConfirmOpen) cancelWipeConfirm();
+          else if (resetConfirmOpen) cancelResetConfirm();
         }
       });
       document.addEventListener("focusout", () => {
@@ -1088,7 +1426,6 @@
   function init() {
     if (initialized || typeof document === "undefined") return;
     initialized = true;
-    buildToggles();
     bindUi();
     bindBackgroundEvents();
     render(null, { force: true });
@@ -1097,10 +1434,14 @@
 
   const helpers = {
     TOAST_DEFAULT,
-    TOGGLES,
+    DEFAULT_CONFIG,
+    CONTROL_DEFS,
+    GROUPS,
     DOMAIN_STATES,
     DOMAIN_LABELS,
     DOMAIN_TITLES,
+    clampInt,
+    parseIntegerInRange,
     normalizeConfig,
     normalizeStats,
     normalizeDomains,
@@ -1114,11 +1455,22 @@
     setHostInList,
     sortDomains,
     wipeConfirmCopy,
+    controlState,
     call,
     refresh,
     render,
+    renderTabs,
+    renderSettings,
     init,
     toast,
+    setActiveTab,
+    getActiveTab() {
+      return activeTab;
+    },
+    updateConfigKey,
+    openResetConfirm,
+    cancelResetConfirm,
+    confirmReset,
     openWipeConfirm,
     cancelWipeConfirm,
     confirmWipe,

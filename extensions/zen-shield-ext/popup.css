@@ -137,6 +137,7 @@ summary {
 
 .pill {
   margin-left: auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: var(--sp-1);
@@ -148,6 +149,52 @@ summary {
   font-size: var(--fs-11);
   font-weight: 600;
   white-space: nowrap;
+}
+
+#status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.icon {
+  display: block;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 120ms ease, filter 120ms ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.icon-btn:active:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.icon-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .pill .dot {
@@ -709,6 +756,206 @@ summary {
 
 .seg-btn[aria-pressed="true"]:disabled {
   opacity: 0.75;
+}
+
+/* Tabs */
+.tabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tab .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.tab:hover {
+  background: var(--hover-bg);
+  color: var(--text);
+}
+
+.tab[aria-selected="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+.tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* Settings */
+.settings-card {
+  gap: var(--sp-2);
+}
+
+.group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--fs-12);
+  font-weight: 700;
+  color: var(--text);
+}
+
+.group-title .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+
+.sub-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 3px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+
+.sub-options .toggle-row,
+.sub-options .field-row {
+  padding-left: 4px;
+}
+
+.group-note {
+  margin: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--fs-11);
+  line-height: 1.35;
+}
+
+.group-divider {
+  width: 100%;
+  height: 1px;
+  margin: 2px 0;
+  border: 0;
+  background: var(--border);
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: 36px;
+  padding: var(--sp-1) 2px;
+  border-radius: var(--radius-sm);
+}
+
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.field-label-text {
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.field-hint {
+  font-size: var(--fs-11);
+  line-height: 1.25;
+  color: var(--muted);
+}
+
+.field-row.is-disabled .field-label-text {
+  color: var(--muted);
+}
+
+.field-control {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 var(--sp-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.field-select {
+  min-width: 96px;
+  cursor: pointer;
+}
+
+.field-number {
+  width: 86px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  cursor: text;
+}
+
+.field-control:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.field-control:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.settings-description {
+  margin: 0;
+  font-size: var(--fs-11);
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.reset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+#reset-config-btn {
+  width: 100%;
+}
+
+.btn-outline-danger {
+  background: var(--surface-2);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
 
 /* Footer status */
