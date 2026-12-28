@@ -73,7 +73,7 @@ A single 10.1 KiB pure-WebExtension with only `tabs`, `alarms`, and `storage` pe
 
 ### Embedded into Zen with one command
 
-`zen-slim` (Rust CLI, 550.8 KiB) embeds the sleeper and safe Zen prefs into a profile:
+`zen-slim` (Rust CLI, 553.5 KiB) embeds the sleeper and safe Zen prefs into a profile:
 
 ```sh
 cargo build --release --bin zen-slim
@@ -132,15 +132,15 @@ All benchmarks are reproducible from this repo; raw data lives in `docs/benchmar
 ### Shipping footprint
 
 <p align="center">
-  <img src="docs/assets/bench-sizes.svg" width="100%" alt="Artifact footprint: WASM 216.4 KiB, shield XPI 111.5 KiB, slim XPI 10.1 KiB, CLI 550.8 KiB" />
+  <img src="docs/assets/bench-sizes.svg" width="100%" alt="Artifact footprint: WASM 216.4 KiB, shield XPI 111.5 KiB, slim XPI 10.1 KiB, CLI 553.5 KiB" />
 </p>
 
 | Artifact | Size | Notes |
 |---|---:|---|
 | `zen_shield.wasm` | **216.4 KiB** (221,562 B) | budget ≤ 230 KiB |
-| `zen-shield@neonbrowser.org.xpi` | **111.5 KiB** (114,197 B) | extension + WASM |
+| `zen-shield@neonbrowser.org.xpi` | **111.5 KiB** (114,224 B) | extension + WASM |
 | `zen-slim@neonbrowser.org.xpi` | **10.1 KiB** (10,385 B) | pure WebExtension |
-| `zen-slim` release binary | **550.8 KiB** (563,984 B) | profile embedder; not a daemon |
+| `zen-slim` release binary | **553.5 KiB** (566,736 B) | profile embedder; not a daemon |
 | native host / power companion | **0 B** | removed |
 
 ### Memory benchmark (real Zen 1.28b, synthetic local tabs)
