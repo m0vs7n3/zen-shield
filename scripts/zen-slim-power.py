@@ -5,9 +5,10 @@ Power mode is an explicit opt-in, per-profile install:
   - copies the zen-slim host binary to <libexec-dir>/zen-slim-host (chmod 755)
   - writes a native messaging host manifest in <host-dir>/zen_slim_host.json
   - copies the power extension XPI into <profile>/extensions/
-  - appends a marked, two-pref block to <profile>/user.js:
+  - appends a marked, three-pref block to <profile>/user.js:
         extensions.experiments.enabled = true
         xpinstall.signatures.required = false
+        extensions.autoDisableScopes = 0
 
 `uninstall` reverses exactly those changes (removing only the marked block from
 user.js). Nothing touches the user's default profile unless --profile-dir points
@@ -31,10 +32,10 @@ EXT_ID = "zen-slim-power@neonbrowser.org"
 HOST_NAME = "zen_slim_host"
 BLOCK_BEGIN = "// >>> zen-slim-power managed begin"
 BLOCK_END = "// <<< zen-slim-power managed end"
-PREF_LINES = [
-    'user_pref("extensions.experiments.enabled", true);',
-    'user_pref("xpinstall.signatures.required", false);',
-]
+PREF_EXPERIMENTS = 'user_pref("extensions.experiments.enabled", true);'
+PREF_SIGNATURES = 'user_pref("xpinstall.signatures.required", false);'
+PREF_AUTODISABLE = 'user_pref("extensions.autoDisableScopes", 0);'
+PREF_LINES = [PREF_EXPERIMENTS, PREF_SIGNATURES, PREF_AUTODISABLE]
 
 DEFAULT_XPI = (
     REPO_ROOT
@@ -46,13 +47,15 @@ DEFAULT_XPI = (
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "zen-slim"
 
 SECURITY_WARNING = (
-    "SECURITY WARNING: power mode installs an unsigned local extension and enables\n"
-    "  extensions.experiments.enabled=true (local experiment APIs) plus\n"
-    "  xpinstall.signatures.required=false for this profile's user.js.\n"
-    "  This weakens add-on signature enforcement for the whole profile.\n"
-    "  The native host exposes browser memory statistics / pressure signals only\n"
-    "  (never URLs, titles, or page content). Restart the browser after installing\n"
-    "  or uninstalling. Revert with: zen-slim-power.py uninstall --profile-dir ..."
+    "SECURITY WARNING: power mode installs an unsigned local extension and writes to\n"
+    "  this profile's user.js:\n"
+    "    extensions.experiments.enabled=true (local experiment APIs)\n"
+    "    xpinstall.signatures.required=false (allow unsigned add-ons)\n"
+    "    extensions.autoDisableScopes=0 (allow sideloaded profile add-ons to stay enabled)\n"
+    "  These prefs weaken add-on signature/auto-disable protections for the whole\n"
+    "  profile. The native host exposes browser memory statistics / pressure signals\n"
+    "  only (never URLs, titles, or page content). Restart the browser after\n"
+    "  installing or uninstalling. Revert with: zen-slim-power.py uninstall --profile-dir ..."
 )
 
 
@@ -98,12 +101,41 @@ def read_manifest_json(path: Path):
         return None
 
 
+def find_managed_block(stripped_lines: list[str]) -> tuple[int, int] | None:
+    """Locate the managed block using line-exact marker matching.
+
+    `stripped_lines` must already have surrounding whitespace stripped per line.
+    Returns (begin_index, end_index) inclusive or None when no markers exist.
+    Raises RuntimeError on malformed/nested/duplicate/unterminated markers.
+    """
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for idx, line in enumerate(stripped_lines):
+        if line == BLOCK_BEGIN:
+            if begin_idx is not None:
+                raise RuntimeError("nested/duplicate zen-slim-power managed begin marker")
+            begin_idx = idx
+        elif line == BLOCK_END:
+            if begin_idx is None:
+                raise RuntimeError("zen-slim-power managed end marker without begin")
+            if end_idx is not None:
+                raise RuntimeError("duplicate zen-slim-power managed end marker")
+            end_idx = idx
+    if begin_idx is not None and end_idx is None:
+        raise RuntimeError("unterminated zen-slim-power managed begin marker")
+    if begin_idx is None:
+        return None
+    assert end_idx is not None
+    return begin_idx, end_idx
+
+
 def user_js_block_state(user_js: Path) -> dict[str, bool]:
     result = {
         "file": user_js.exists(),
         "block": False,
         "experiments_pref": False,
         "signatures_pref": False,
+        "auto_disable_pref": False,
     }
     if not user_js.exists():
         return result
@@ -113,19 +145,26 @@ def user_js_block_state(user_js: Path) -> dict[str, bool]:
         return result
     lines = [line.strip() for line in text.splitlines()]
     try:
-        start = lines.index(BLOCK_BEGIN)
-        end = lines.index(BLOCK_END, start + 1)
-        block_lines = lines[start + 1 : end]
-        result["block"] = True
-        result["experiments_pref"] = (
-            'user_pref("extensions.experiments.enabled", true);' in block_lines
-        )
-        result["signatures_pref"] = (
-            'user_pref("xpinstall.signatures.required", false);' in block_lines
-        )
-    except ValueError:
-        pass
+        block = find_managed_block(lines)
+    except RuntimeError:
+        return result
+    if block is None:
+        return result
+    start, end = block
+    block_lines = lines[start + 1 : end]
+    result["block"] = True
+    result["experiments_pref"] = PREF_EXPERIMENTS in block_lines
+    result["signatures_pref"] = PREF_SIGNATURES in block_lines
+    result["auto_disable_pref"] = PREF_AUTODISABLE in block_lines
     return result
+
+
+def validate_user_js_markers(user_js: Path) -> None:
+    """Validate existing markers (line-exact) before touching any files."""
+    if not user_js.exists():
+        return
+    text = user_js.read_text(encoding="utf-8")
+    find_managed_block([line.strip() for line in text.splitlines()])
 
 
 def validate_xpi(path: Path) -> str | None:
@@ -144,25 +183,41 @@ def validate_xpi(path: Path) -> str | None:
     return None
 
 
+def render_pref_block() -> str:
+    return "\n".join([BLOCK_BEGIN, *PREF_LINES, BLOCK_END]) + "\n"
+
+
 def append_pref_block(user_js: Path) -> bool:
-    """Append the marked pref block unless already present. Returns True if written."""
+    """Append/upgrade the marked pref block. Returns True if user.js was written.
+
+    Marker detection is line-exact, matching uninstall/status. A line that merely
+    mentions marker text is treated as ordinary content. Existing managed blocks
+    are upgraded in place (no duplicate block) when a required pref is missing.
+    """
     existing = ""
     if user_js.exists():
         existing = user_js.read_text(encoding="utf-8")
-        has_begin = BLOCK_BEGIN in existing
-        has_end = BLOCK_END in existing
-        if has_begin and has_end:
-            return False
-        if has_begin or has_end:
-            raise RuntimeError(
-                f"{user_js} contains an unterminated zen-slim-power managed block; "
-                "fix or remove it manually before installing"
+        raw_lines = existing.splitlines(keepends=True)
+        stripped = [line.strip() for line in raw_lines]
+        block = find_managed_block(stripped)
+        if block is not None:
+            start, end = block
+            block_lines = stripped[start + 1 : end]
+            if all(pref in block_lines for pref in PREF_LINES):
+                return False
+            new_lines = (
+                raw_lines[:start]
+                + [BLOCK_BEGIN + "\n"]
+                + [pref + "\n" for pref in PREF_LINES]
+                + [BLOCK_END + "\n"]
+                + raw_lines[end + 1 :]
             )
+            user_js.write_text("".join(new_lines), encoding="utf-8")
+            return True
     user_js.parent.mkdir(parents=True, exist_ok=True)
     if existing and not existing.endswith("\n"):
         existing += "\n"
-    block = "\n".join([BLOCK_BEGIN, *PREF_LINES, BLOCK_END]) + "\n"
-    user_js.write_text(existing + block, encoding="utf-8")
+    user_js.write_text(existing + render_pref_block(), encoding="utf-8")
     return True
 
 
@@ -171,33 +226,76 @@ def strip_pref_block(user_js: Path) -> tuple[int, bool]:
     if not user_js.exists():
         return 0, False
     text = user_js.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    removed = 0
-    in_block = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped == BLOCK_BEGIN:
-            if in_block:
-                raise RuntimeError(f"nested managed begin marker in {user_js}")
-            in_block = True
-            removed += 1
-            continue
-        if in_block:
-            removed += 1
-            if stripped == BLOCK_END:
-                in_block = False
-            continue
-        out.append(line)
-    if in_block:
-        raise RuntimeError(
-            f"{user_js} has an unterminated zen-slim-power managed block; "
-            "refusing to modify it automatically"
-        )
-    if removed == 0:
+    raw_lines = text.splitlines(keepends=True)
+    block = find_managed_block([line.strip() for line in raw_lines])
+    if block is None:
         return 0, False
-    user_js.write_text("".join(out), encoding="utf-8")
-    return removed, True
+    start, end = block
+    new_lines = raw_lines[:start] + raw_lines[end + 1 :]
+    user_js.write_text("".join(new_lines), encoding="utf-8")
+    return end - start + 1, True
+
+
+def backup_file(backups: dict[Path, tuple], path: Path) -> None:
+    """Record a file's prior state before the installer modifies/removes it."""
+    if path in backups:
+        return
+    if path.is_symlink():
+        backups[path] = ("symlink", os.readlink(path))
+    elif path.is_file():
+        backups[path] = ("file", path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    else:
+        backups[path] = ("absent",)
+
+
+def restore_file(path: Path, saved: tuple) -> None:
+    kind = saved[0]
+    if kind == "absent":
+        if path.exists() or path.is_symlink():
+            path.unlink()
+    elif kind == "symlink":
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(saved[1], path)
+    else:
+        _, data, mode = saved
+        if path.is_symlink():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        os.chmod(path, mode)
+
+
+def rollback_install(
+    backups: dict[Path, tuple], created_dirs: set[Path]
+) -> list[str]:
+    errors: list[str] = []
+    for path, saved in backups.items():
+        try:
+            restore_file(path, saved)
+        except OSError as exc:
+            errors.append(f"failed to restore {path}: {exc}")
+    for directory in sorted(created_dirs, key=lambda d: len(d.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return errors
+
+
+def ensure_dir(path: Path, created_dirs: set[Path]) -> None:
+    """mkdir -p while remembering which directories did not exist before."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    path.mkdir(parents=True, exist_ok=True)
+    created_dirs.update(missing)
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -232,37 +330,56 @@ def cmd_install(args: argparse.Namespace) -> int:
     if xpi_err:
         print(f"error: {xpi_err}", file=sys.stderr)
         return 1
-
-    # 1. Host binary copy (fresh copy to avoid replacing a running executable in place).
-    p["libexec_dir"].mkdir(parents=True, exist_ok=True)
-    if p["host_bin"].exists() or p["host_bin"].is_symlink():
-        p["host_bin"].unlink()
-    shutil.copy2(p["binary_src"], p["host_bin"])
-    os.chmod(
-        p["host_bin"],
-        stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH,
-    )
-
-    # 2. Native messaging host manifest with absolute executable path.
-    p["host_dir"].mkdir(parents=True, exist_ok=True)
-    manifest_obj = {
-        "name": HOST_NAME,
-        "description": "zen-slim power companion native host (memory stats and pressure signals only)",
-        "path": str(p["host_bin"].resolve()),
-        "type": "stdio",
-        "allowed_extensions": [EXT_ID],
-    }
-    p["manifest"].write_text(json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8")
-
-    # 3. Power extension XPI sideloaded into the target profile.
-    p["profile_ext_dir"].mkdir(parents=True, exist_ok=True)
-    shutil.copy2(p["xpi_src"], p["profile_xpi"])
-
-    # 4. Marked prefs block in user.js (idempotent).
     try:
-        prefs_written = append_pref_block(p["user_js"])
+        validate_user_js_markers(p["user_js"])
     except (OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    backups: dict[Path, tuple] = {}
+    created_dirs: set[Path] = set()
+    try:
+        # 1. Host binary copy (fresh copy to avoid replacing a running executable in place).
+        ensure_dir(p["libexec_dir"], created_dirs)
+        backup_file(backups, p["host_bin"])
+        if p["host_bin"].exists() or p["host_bin"].is_symlink():
+            p["host_bin"].unlink()
+        shutil.copy2(p["binary_src"], p["host_bin"])
+        os.chmod(
+            p["host_bin"],
+            stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH,
+        )
+
+        # 2. Native messaging host manifest with absolute executable path.
+        ensure_dir(p["host_dir"], created_dirs)
+        backup_file(backups, p["manifest"])
+        manifest_obj = {
+            "name": HOST_NAME,
+            "description": "zen-slim power companion native host (memory stats and pressure signals only)",
+            "path": str(p["host_bin"].resolve()),
+            "type": "stdio",
+            "allowed_extensions": [EXT_ID],
+        }
+        p["manifest"].write_text(
+            json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
+        )
+
+        # 3. Power extension XPI sideloaded into the target profile.
+        ensure_dir(p["profile_ext_dir"], created_dirs)
+        backup_file(backups, p["profile_xpi"])
+        shutil.copy2(p["xpi_src"], p["profile_xpi"])
+
+        # 4. Marked prefs block in user.js (idempotent / upgraded in place).
+        backup_file(backups, p["user_js"])
+        prefs_written = append_pref_block(p["user_js"])
+    except (OSError, RuntimeError, shutil.Error) as exc:
+        rollback_errors = rollback_install(backups, created_dirs)
+        print(
+            f"error: install failed and partial changes were rolled back: {exc}",
+            file=sys.stderr,
+        )
+        for err in rollback_errors:
+            print(f"  rollback problem: {err}", file=sys.stderr)
         return 1
 
     print("\nInstalled zen-slim power mode:")
@@ -364,9 +481,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"[{'OK' if prefs['signatures_pref'] else 'MISSING'}] pref xpinstall.signatures.required=false"
     )
     print(
+        f"[{'OK' if prefs['auto_disable_pref'] else 'MISSING'}] pref extensions.autoDisableScopes=0"
+    )
+    print(
         f"[{'OK' if prefs['block'] else 'MISSING'}] user.js managed block in {p['user_js']}"
     )
-    installed = host_ok and manifest_ok and xpi_ok and prefs["block"] and prefs["experiments_pref"] and prefs["signatures_pref"]
+    installed = (
+        host_ok
+        and manifest_ok
+        and xpi_ok
+        and prefs["block"]
+        and prefs["experiments_pref"]
+        and prefs["signatures_pref"]
+        and prefs["auto_disable_pref"]
+    )
     print(f"Power mode installed for this profile: {'yes' if installed else 'no'}")
     return 0
 

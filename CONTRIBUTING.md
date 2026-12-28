@@ -61,7 +61,8 @@ CI uses Mozilla's Firefox ESR tarball for the `--browser firefox` smoke job.
 ## Local Extension Install (Baseline vs Power)
 
 Zen (like Firefox release builds) blocks unsigned local add-ons unless the profile
-sets `user_pref("xpinstall.signatures.required", false);` and the browser is
+sets `user_pref("xpinstall.signatures.required", false);` (and for profile
+`sideloads`, `user_pref("extensions.autoDisableScopes", 0);`) and the browser is
 restarted. `about:debugging` temporary loading also works for ad-hoc testing.
 
 - **Baseline slim** (`zen-slim@neonbrowser.org`) is a pure WebExtension with only
@@ -92,21 +93,24 @@ Power-mode install is idempotent and touches only:
    `allowed_extensions: ["zen-slim-power@neonbrowser.org"]`; `--host-dir` defaults
    to `~/.mozilla/native-messaging-hosts`)
 3. `<profile>/extensions/zen-slim-power@neonbrowser.org.xpi`
-4. A marked block appended to `<profile>/user.js` only if not already present:
+4. A marked block appended to `<profile>/user.js` only if not already present
+   (existing managed blocks are upgraded in place; failed installs roll back):
 
    ```js
    // >>> zen-slim-power managed begin
    user_pref("extensions.experiments.enabled", true);
    user_pref("xpinstall.signatures.required", false);
+   user_pref("extensions.autoDisableScopes", 0);
    // <<< zen-slim-power managed end
    ```
 
 `--profile-dir` is always required (no auto-detection, so the default profile is
 never edited silently). `--xpi`, `--binary`, `--host-dir`, `--libexec-dir`, and
 `--home` (test override for default dirs) are available. The installer prints a
-security warning: the signature pref weakens add-on signature enforcement for the
-whole profile, and the host exposes memory statistics/pressure signals only (never
-URLs, titles, or page content). Restart the browser after install **or** uninstall.
+security warning: these prefs weaken add-on signature enforcement and enable
+profile sideloads for the whole profile, and the host exposes memory
+statistics/pressure signals only (never URLs, titles, or page content). Restart
+the browser after install **or** uninstall.
 
 ## Benchmarks
 
