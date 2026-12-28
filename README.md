@@ -1,184 +1,207 @@
-# zen-shield & zen-slim
+<div align="center">
+  <img src="docs/assets/banner.svg" width="100%" alt="zen-shield & zen-slim — local-first privacy and lightweight tab sleeping for Zen Browser" />
+</div>
 
-Small, local-first privacy and tab-memory tools for Zen Browser (Gecko / Firefox 115+):
+<p align="center">
+  <img src="docs/assets/showcase.png" width="100%" alt="Zen Shield overview/settings and Zen Slim popups in light and dark themes" />
+</p>
 
-- **zen-shield** — an MV2 WebExtension backed by a small Rust → WebAssembly engine that cleans tracking URLs, learns cookie/ETag/query-ID trackers, guards LAN/DNS-rebinding targets, and adds GPC, Referer trimming, site-data wipe, and burn-on-close.
-- **zen-slim** — a pure-WebExtension background-tab sleeper (`tabs.discard`) with an off-by-default idle policy.
-- **zen-slim Power Companion** — an **optional, explicit opt-in** privileged addon + native Rust host that adds real Linux memory telemetry and pressure-only tab sleeping.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981.svg" alt="Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Rust-%E2%86%92%20WASM-216.4%20KiB-06b6d4.svg" alt="WASM 216.4 KiB" />
+  <img src="https://img.shields.io/badge/zen--slim-10.1%20KiB%20XPI-34d399.svg" alt="zen-slim 10.1 KiB" />
+  <img src="https://img.shields.io/badge/native%20host-none-6366f1.svg" alt="No native host" />
+</p>
 
-No telemetry, no remote rule updates, no network calls beyond the browser's own `browser.dns.resolve()` used by the LAN guard.
+**zen-shield** is a small MV2 WebExtension backed by a Rust → WebAssembly privacy engine where **every privacy/security feature has its own switch**. **zen-slim** is a 10 KiB pure-WebExtension background-tab sleeper that **embeds itself and its Zen prefs straight into your Zen profile** with one CLI command.
 
-> **Status:** the extensions are not published on addons.mozilla.org. Zen blocks unsigned add-ons by default, so local install uses either `about:debugging` temporary loading or a local profile with signature enforcement disabled (see [Install](#install)). Power mode additionally enables local experiment APIs for one profile. Read [Security](#security-and-limitations) before enabling it.
+No telemetry. No native host. No privileged experiment APIs. No fake memory gauges.
 
-## What is actually implemented
+---
 
-### zen-shield (`zen-shield@neonbrowser.org`, MV2, `0.2.0`)
+## Components
 
-Rust core (`crates/zen-shield-core`) compiled to `wasm32-unknown-unknown`, called synchronously from the MV2 background page:
+### 1. zen-shield (`zen-shield@neonbrowser.org`, v0.3.0)
 
-| Feature | Behaviour |
-|---|---|
-| **URL cleaner** | Strips known tracking parameters (`utm_*`, `fbclid`, `gclid`, etc.) and unwraps known redirectors. Host rules match only the exact domain or its subdomains; OAuth/SSO/payment/signed-URL paths are preserved. Copy Clean URL is in the link/page context menu. |
-| **Tracker learner** | Shannon-entropy (`≥ 12 bits`) on cookie / `Set-Cookie` / query values, cross-site ETag re-identification (≥ 3 first-party sites), and per-domain `Allow` / `Block cookies` / `Block` / `Auto` controls. State is bounded (500 domains, 30-day expiry) and stored locally. Disabling "Learn trackers" stops learning only; existing rules remain enforced. |
-| **LAN / DNS guard** | Blocks requests and WebSocket (`ws://`, `wss://`) connections from public pages to private/reserved IPv4/IPv6 targets, including IPv4-mapped, obfuscated `inet_aton` forms (`127.1`, `0x7f000001`, `017700000001`), and resolved DNS answers that point at private ranges. Main-frame navigations are checked when the browser reports a public initiator; direct address-bar navigation is allowed. Same-host local development is allowed. |
-| **GPC** | Sends `Sec-GPC: 1`. |
-| **Referer** | Trims cross-origin `Referer` to the origin; same-origin requests are untouched. |
-| **Cookies** | Removes `Cookie` headers for cookie-blocked domains; tracks and strips `Set-Cookie` from learned tracker domains. |
-| **Site data** | "Clear site data" and burn-on-close use `browser.browsingData.remove({hostnames:[host]}, {cookies, localStorage, indexedDB, serviceWorkers})`. Success is reported only when the browser call resolves. |
-| **Cache** | `F9` (or header button) clears the HTTP cache and reloads the active HTTP(S) tab. |
-| **Per-site pause** | Pause/resume the shield on the current host (subdomain-aware; resuming removes a matching parent rule). |
-| **Failure behaviour** | If the WASM engine fails to start, requests pass through unchanged and the popup shows "Protection unavailable — Retry". WASM init is attempted for up to 2 s; requests never wait longer than that. |
+MV2 WebExtension (`webRequest` blocking) + `zen_shield.wasm` (216.4 KiB, `#![forbid(unsafe_code)]` Rust core). The popup has two tabs: **Overview** (current site, real stats, domain rules) and **Settings** (every module and sub-option is configurable).
 
-**Not included (removed on purpose):** User-Agent / Client-Hints spoofing, canvas noise, and any injected content scripts. They caused site breakage and were weaker than they claimed. There is no ad-blocking list engine.
+| Group | Setting | Key | Default |
+|---|---|---|---|
+| Protection | Protection enabled (master) | `enabled` | on |
+| URL cleaning | Clean URLs (module) | `url_cleaner_enabled` | on |
+| | Strip tracking parameters | `url_strip_params` | on |
+| | Unwrap redirect links | `url_unwrap_redirects` | on |
+| Tracker blocking | Learn new trackers (module) | `heuristic_enabled` | on |
+| | Learn from cookies & Set-Cookie | `heuristic_learn_cookies` | on |
+| | Learn from query IDs | `heuristic_learn_query_ids` | on |
+| | Learn from ETag re-identification | `heuristic_learn_etags` | on |
+| | Learn from CNAME cloaking | `heuristic_learn_cname` | on |
+| | Promote after N sites (2–5) | `tracking_threshold` | 3 |
+| | Strictly block learned trackers | `strict_block_learned` | off |
+| | Block cookies for cookie-blocked domains | `cookie_protection_enabled` | on |
+| LAN & DNS guard | LAN & DNS guard (module) | `lan_guard_enabled` | on |
+| | Block private IP addresses | `lan_block_private_ips` | on |
+| | Block DNS rebinding | `lan_block_dns_rebinding` | on |
+| | Block CNAME cloaking | `lan_block_cname_cloaking` | on |
+| | DNS lookup wait (10–250 ms) | `dns_timeout_ms` | 25 |
+| Headers | Send Global Privacy Control (`Sec-GPC: 1`) | `gpc_enabled` | on |
+| | Trim cross-origin Referer to origin | `referer_trim_enabled` | on |
+| Overview | Pause/Resume on this site | `allowlist_hosts` | — |
+| | Clear site data (cookies, localStorage, IndexedDB, serviceWorkers) | — | — |
+| | Burn on close (clear when last tab closes) | `burn_on_close_hosts` | off |
+| | Domain rules: Auto / Allow / Block cookies / Block | — | Auto |
+| | Clear cache & reload (`F9`, or header button) | — | — |
+| | Copy clean URL (link/page context menu) | — | — |
+| Settings | Reset all settings to defaults | — | — |
 
-**LAN/DNS guard limits (read honestly):**
-- It is a WebExtension `webRequest` filter, not a network sandbox.
-- A DNS answer for a host that is not yet cached cannot block the *first* request: the guard waits at most **25 ms** for `browser.dns.resolve()` (single-flight per host), fails open, and blocks later requests once the answer is cached (positive answers 5 min / 300 s). Negative entries are cached 60 s. A timeout leaves the host unresolved.
-- CNAME-cloaking detection uses a small built-in suffix list (best effort, not exhaustive).
-- Host cache is in-memory and resets with the background page.
+Sub-options are disabled (with a visible reason) while their parent module/master is off; values are kept. Every change is validated, persisted, and reverted in the UI if saving fails. Settings are stored in `browser.storage.local` (schema 3; older configs migrate).
 
-### zen-slim baseline (`zen-slim@neonbrowser.org`, MV2, `0.3.0`)
+**Honest limits**
+- The LAN/DNS guard is a WebExtension filter, not a firewall. A first-seen hostname with no cached DNS answer can't be blocked: the guard waits up to `dns_timeout_ms` (25 ms default, single-flight), fails open, and blocks later requests once the answer is cached (positive 5 min, negative 60 s). Direct address-bar navigation to private addresses is allowed; main-frame checks apply when the browser reports a public initiator.
+- CNAME-cloaking detection uses a short built-in suffix list (best effort). Tracker learning/URL cleaning are heuristics — use **Pause on this site** if a site breaks.
+- **Not included (removed on purpose):** UA/Client-Hints spoofing, canvas noise, injected content scripts, and any ad-block list engine.
+- WASM init is bounded at 2 s; if it fails, requests pass through unchanged and the popup shows "Protection unavailable — Retry".
 
-Pure WebExtension; permissions are only `tabs`, `alarms`, `storage`.
+### 2. zen-slim (`zen-slim@neonbrowser.org`, v0.4.0)
 
-- **Manual:** "Freeze background tabs" discards eligible non-active tabs with `tabs.discard`. Skipped tabs: pinned (when protected), audible (when protected), already discarded, non-HTTP(S), and hosts on the "Always keep awake" allowlist (subdomain-aware).
-- **Idle policy (off by default):** when enabled, a 5-minute alarm discards eligible background tabs inactive for N minutes (15–720, default 60). Uses `tabs.discard`, so the browser itself refuses to discard tabs that cannot be restored safely.
-- **No memory numbers** in basic mode. It cannot measure system RAM or call Gecko's memory compactor.
-- Config schema 2 with validation/clamping; unsaved popup edits are not overwritten by refreshes.
+A single 10.1 KiB pure-WebExtension with only `tabs`, `alarms`, and `storage` permissions:
 
-### zen-slim Power Companion (`zen-slim-power@neonbrowser.org`, MV2, `0.1.0`, optional)
+- **Idle sleep ON by default:** background tabs not accessed for **60 minutes** are discarded with `tabs.discard` (configurable 15–720 min, or turn it off). Discarded tabs restore when clicked; Gecko refuses to discard tabs that cannot be restored (e.g. active tabs / blocking `beforeunload`).
+- **Manual:** "Freeze background tabs" discards eligible non-active tabs.
+- **Protections:** pinned tabs, audible tabs, current active tabs, already-discarded tabs, non-HTTP(S) tabs, and an exact/subdomain-aware **Always keep awake** allowlist.
+- **No memory numbers, no privileged APIs, no companion daemon.** It only reports real tab counts (Total / Sleeping / Eligible).
 
-A separate privileged addon + native messaging host (`zen-slim` binary run as `zen-slim-host`). Installed only via `scripts/zen-slim-power.py` for one explicit profile.
+### Embedded into Zen with one command
 
-- Reads total browser process-tree PSS and system available RAM from `/proc` (Linux only) via the native host. **No URLs, titles, tab IDs, or page content are sent to the host or logged.**
-- "Memory manager active" shows real values: browser PSS, available RAM, process count.
-- **Pressure-only discarding:** a 60-second tick discards eligible tabs only when browser PSS exceeds the ceiling (default 1200 MiB) or available RAM is below the floor (default 2048 MiB), capped at 4 tabs/tick. It never discards on idle timers. Before acting it pulls the baseline's current `enabled`, pinned/audible protections and allowlist; if policy is unavailable or `enabled` is false it does nothing. Tabs marked as split view, Glance, Essentials, PiP, WebRTC, or dirty `beforeunload` are protected.
-- "Compact memory" calls Gecko's `minimizeMemoryUsage()` (and drops an idle preloaded new-tab browser if present).
-- If the experiment API, host, or binary is missing, the companion reports `connected:false` / `engine_unavailable`; the baseline popup stays in **Basic mode** (no fake numbers).
-- Thresholds are stored in `powerConfig` and validated (finite positive numbers, clamped 64–1,048,576 MiB).
-
-> Power mode does **not** work in ordinary signed add-ons: Gecko restricts `experiment_apis` to privileged addons or profiles with experiments enabled. The installer therefore writes two prefs (`extensions.experiments.enabled=true`, `xpinstall.signatures.required=false`) plus `extensions.autoDisableScopes=0` into the target profile's `user.js` inside a marked block, and `uninstall` removes exactly that block and the files it created.
-
-## Install
-
-### Requirements
-
-- Zen Browser 1.28b (tested) or Firefox 115+ (MV2 support; PowerShell not applicable)
-- Linux for **Power mode only** (`/proc`, native messaging)
-- From a clone: Rust stable + `wasm32-unknown-unknown` target, Node.js ≥ 20.19, Python 3
-
-### Build
-
-```sh
-bash scripts/package-shield.sh        # target + extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
-bash scripts/package-slim.sh          # extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi
-node scripts/bench-latency.mjs        # optional reproducible latency check
-```
-
-### Load in Zen
-
-**A. Temporary (simplest, lasts until browser restart):**
-1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**
-2. Pick `extensions/zen-shield-ext/manifest.json` and `extensions/zen-slim-ext/manifest.json` (built XPIs also load here).
-
-**B. Persistent in a local profile (unsigned):**
-1. Copy the XPI(s) into `<profile>/extensions/` (e.g. `zen-shield@neonbrowser.org.xpi`, `zen-slim@neonbrowser.org.xpi`).
-2. Add both lines to `<profile>/user.js` and restart Zen:
-
-   ```js
-   user_pref("xpinstall.signatures.required", false);
-   user_pref("extensions.autoDisableScopes", 0);
-   ```
-
-   `autoDisableScopes=0` is required: without it Zen sideloads locally copied XPIs as disabled (`userDisabled=true`). Both prefs weaken add-on signature enforcement for that whole profile — use a dedicated profile if that matters. Release-channel Firefox ignores them; Zen and Firefox ESR/Dev Edition/Nightly honour them.
-
-### Optional: enable Power mode (opt-in, per profile)
+`zen-slim` (Rust CLI, 550.8 KiB) embeds the sleeper and safe Zen prefs into a profile:
 
 ```sh
 cargo build --release --bin zen-slim
-bash scripts/package-slim-power.sh
-python3 scripts/zen-slim-power.py install --yes --profile-dir /path/to/zen-profile
-# restart Zen; the baseline popup should now show "Memory manager active"
-python3 scripts/zen-slim-power.py status --profile-dir /path/to/zen-profile
-python3 scripts/zen-slim-power.py uninstall --profile-dir /path/to/zen-profile   # revert everything
+bash scripts/package-slim.sh
+
+# Auto-detects the Zen profile, writes managed user.js prefs + copies the XPI
+bash scripts/embed-zen-slim.sh                     # or: ./target/release/zen-slim embed
+bash scripts/embed-zen-slim.sh --with-shield       # also sideload zen-shield + native privacy prefs
+./target/release/zen-slim audit                    # show what is embedded
+./target/release/zen-slim revert                   # remove managed block + copied XPI(s)
 ```
 
-`install` (requires `--yes`) copies the host binary to `~/.local/libexec/zen-slim-host` (`--libexec-dir`), writes `~/.mozilla/native-messaging-hosts/zen_slim_host.json` (`--host-dir`), copies the power XPI into `<profile>/extensions/`, and appends a marked block to `<profile>/user.js`:
+`embed` writes a marked block to `<profile>/user.js`: a conservative memory preset by default (`balanced`, or `--preset aggressive`), plus `xpinstall.signatures.required=false` and `extensions.autoDisableScopes=0` so locally copied XPIs are not sideloaded as disabled. It copies the XPI(s) into `<profile>/extensions/`. **Restart Zen afterwards.** `revert` strips only the managed block (preserving unrelated edits), removes copied XPIs, and cleans up legacy zen-slim artifacts if present. `zen-slim` never guesses a profile for revert/audit unless `--profile`/`ZEN_PROFILE_DIR` or `profiles.ini` provides one.
 
-```js
-// >>> zen-slim-power managed begin
-user_pref("extensions.experiments.enabled", true);
-user_pref("xpinstall.signatures.required", false);
-user_pref("extensions.autoDisableScopes", 0);
-// <<< zen-slim-power managed end
-```
+Profile discovery: `--profile PATH` → `ZEN_PROFILE_DIR` → `~/.config/zen/profiles.ini` → `~/.var/app/app.zen_browser.zen/.config/zen/profiles.ini` → `~/snap/zen-browser/current/.config/zen/profiles.ini` (prefers `Default=1` or first profile with `prefs.js`). Use `--dry-run` to preview.
 
-The command prints a security warning. `uninstall` removes the manifest, host binary, XPI, and only the marked pref block (unrelated `user.js` lines are preserved). Restart Zen after install or uninstall. Install is idempotent and rolls back on failure; the default profile is never guessed — `--profile-dir` is required.
+> **Security note:** embedding unsigned local add-ons disables add-on signature enforcement for that Zen profile (`xpinstall.signatures.required=false`). Use a dedicated profile if that matters. The `balanced` preset also disables some background ML/telemetry features and caps caches — inspect the generated block with `--dry-run` first. `revert` removes all of it.
 
-## UI
+### 3. Manual / temporary loading (no embed)
 
-Both popups use the same zero-framework 360 px design system: light/dark via `prefers-color-scheme`, WCAG AA tokens, visible focus rings, ≥ 32 px targets, `aria-live` status footer, inline error/retry states, and no polling that steals focus. Shield has header status pill, site card (Pause/Resume, Clear site data with inline confirmation), real stat tiles, protections, and per-domain rules. Slim has mode pill, real tab counts, freeze/compact buttons (compact only when Power is connected), settings with explicit Save, and real memory tiles + gauge only in Power mode.
+Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and pick `extensions/zen-shield-ext/manifest.json` or `extensions/zen-slim-ext/manifest.json` (or the built XPIs in each `dist/`). Lasts until Zen restarts. No prefs needed.
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" width="100%" alt="Architecture: zen-shield MV2 pipeline + WASM core, zen-slim popup/tabs.discard, and Zen profile embed" />
+</p>
+
+More detail: [docs/ZEN_SHIELD_ARCHITECTURE.md](docs/ZEN_SHIELD_ARCHITECTURE.md).
+
+---
+
+## Benchmarks
+
+All benchmarks are reproducible from this repo; raw data lives in `docs/benchmarks/`.
+
+### WASM round-trip latency
+
+<p align="center">
+  <img src="docs/assets/bench-latency.svg" width="100%" alt="Bar chart: WASM round-trip latency per request case (p50/p95)" />
+</p>
+
+`node scripts/bench-latency.mjs --n 1000 --json` on the dev machine (Node v26.15.1, 221,562-byte WASM). Sync bridge path: JSON encode → copy into WASM → engine call → decode; machine-dependent, run it yourself:
+
+| Case | avg | p50 | p95 |
+|---|---:|---:|---:|
+| Request · clean tracking URL | 10.73 µs | 11.29 µs | 15.79 µs |
+| Request · plain allow (fast path) | 3.83 µs | 3.71 µs | 4.42 µs |
+| Before send headers | 10.04 µs | 9.42 µs | 11.38 µs |
+| Headers received | 8.40 µs | 8.25 µs | 9.38 µs |
+| Clean-URL command | 5.34 µs | 5.12 µs | 6.46 µs |
+| DNS resolved · rebinding block | 4.57 µs | 4.25 µs | 6.67 µs |
+
+### Shipping footprint
+
+<p align="center">
+  <img src="docs/assets/bench-sizes.svg" width="100%" alt="Artifact footprint: WASM 216.4 KiB, shield XPI 111.5 KiB, slim XPI 10.1 KiB, CLI 550.8 KiB" />
+</p>
+
+| Artifact | Size | Notes |
+|---|---:|---|
+| `zen_shield.wasm` | **216.4 KiB** (221,562 B) | budget ≤ 230 KiB |
+| `zen-shield@neonbrowser.org.xpi` | **111.5 KiB** (114,197 B) | extension + WASM |
+| `zen-slim@neonbrowser.org.xpi` | **10.1 KiB** (10,385 B) | pure WebExtension |
+| `zen-slim` release binary | **550.8 KiB** (563,984 B) | profile embedder; not a daemon |
+| native host / power companion | **0 B** | removed |
+
+### Memory benchmark (real Zen 1.28b, synthetic local tabs)
+
+<p align="center">
+  <img src="docs/assets/bench-memory.svg" width="100%" alt="Memory chart: stock Zen vs slim-embedded Zen across idle, churn, mixed, and proxy-lab scenarios" />
+</p>
+
+`python3 scripts/benchmark-zen.py --json-out docs/benchmarks/memory.json` — stock Zen 1.28b vs the same Zen with `zen-slim embed --preset balanced` (managed `user.js` preset + 10 KiB extension), isolated temp HOME/profile, identical settle/CPU windows. Raw data: `docs/benchmarks/memory.json`.
+
+| Scenario | Stock total (PSS+Swap) | Slim-embedded total | Delta | Stock CPU / Slim CPU |
+|---|---:|---:|---:|---:|
+| Idle · 1 blank tab | 668.4 MiB | **534.7 MiB** | **−133.7 MiB (−20.0%)** | 0.5% / 0.7% |
+| Churn · 10 tabs allocate/free | 1221.4 MiB | **974.5 MiB** | **−246.9 MiB (−20.2%)** | 19.4% / 2.5% |
+| Mixed · 2 × 220 MiB + 8 × 15 MiB | 1414.5 MiB | **1259.2 MiB** | **−155.3 MiB (−11.0%)** | 58.0% / 2.7% |
+| Proxy lab · memory load | 787.7 MiB | **680.1 MiB** | **−107.7 MiB (−13.7%)** | 0.0% / 0.0% |
+
+**Read this honestly:** this is a whole-profile comparison on the dev machine (10 logical CPUs, 14 GiB RAM, Zen 1.28b), one synthetic run per arm. The slim arm combines the `balanced` `user.js` preset (process count, session restore, cache caps, ML/telemetry off) **and** the zen-slim extension — the delta is not attributable to the extension alone. Counts are `/proc/<pid>/smaps_rollup` PSS + SwapPss for the browser process tree (in the `mixed` slim run, ~408.8 MiB was swapped while stock had 0 swap, which is why total PSS+Swap is the headline metric and PSS alone fell further). The `privacy` row is just a proxy-lab memory workload; zen-shield is not installed in either arm. Results vary by machine, profile, and tabs; run the script yourself and report your own machine if you publish numbers.
+
+---
 
 ## Verify
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                 # 60 Rust tests (core + wasm + zen-slim)
-npm ci && npm run lint && npm test     # ESLint + 132 Node tests (node --test)
-bash scripts/package-shield.sh && bash scripts/package-slim.sh && bash scripts/package-slim-power.sh
-bash scripts/check-sizes.sh            # WASM ≤ 230 KiB, zen-slim release ≤ 3 MiB
-python3 scripts/smoke-zen.py --power   # headless Zen: loads all 3 XPIs, checks active + no JS errors
-node scripts/bench-latency.mjs         # reproducible WASM roundtrip latency (p50/p95)
+cargo test --workspace                 # 64 Rust tests (46 core, 3 wasm ABI, 15 zen-slim CLI)
+npm ci && npm run lint && npm test     # ESLint + 130 Node tests (23 suites)
+bash scripts/package-shield.sh && bash scripts/package-ext.sh
+bash scripts/check-sizes.sh            # WASM ≤ 230 KiB, binary ≤ 3 MiB, prints XPI sizes
+python3 scripts/smoke-zen.py           # headless Zen: shield + slim active, no extension JS errors
+node scripts/bench-latency.mjs --n 500 --json
+bash scripts/embed-zen-slim.sh --profile /tmp/profile --dry-run
+npm run visuals                         # re-render popup screenshots + showcase (needs Chromium)
+npm run charts                          # re-render benchmark SVGs from docs/benchmarks/*.json
 ```
 
-`scripts/smoke-zen.py` uses a temporary HOME/profile, writes the unsigned/experiment prefs, launches headless `zen-browser` (or `--browser firefox`, ESR/Dev/Nightly), then asserts in `extensions.json` that each addon is `active:true` with no disabled/manifest error and scans the browser log for extension JS errors. CI runs it with Firefox ESR.
+`scripts/smoke-zen.py` creates a throwaway HOME + profile, sideloads the packaged XPIs with the required prefs, launches headless Zen (or `--browser firefox` ESR/Dev/Nightly), and checks `extensions.json` (`active=true`, not disabled) plus the browser log for extension JS errors. CI runs it with Firefox ESR.
 
-### Measured sizes
+`scripts/render-visuals.mjs` uses `playwright-core` + a local Chromium (`CHROMIUM_PATH` overrides `/usr/bin/chromium`) to screenshot the real popup HTML/CSS/JS with a mocked `browser` API. `scripts/render-charts.mjs` turns `docs/benchmarks/*.json` and built artifact sizes into the SVG charts above.
 
-- `zen_shield.wasm`: **210.2 KiB** raw (215,214 bytes); `zen-shield` XPI: **~104 KiB** (106,903 bytes)
-- `zen-slim` XPI: **~13 KiB** (12,808 bytes); `zen-slim-power` XPI: **~9 KiB** (9,330 bytes)
-- `zen-slim` release binary (also native host): **~0.80 MiB** (838,872 bytes)
-
-### Latency (example local run, machine-dependent)
-
-`node scripts/bench-latency.mjs --n 500` on the dev machine:
-
-| payload | avg | p50 | p95 |
-|---|---:|---:|---:|
-| `on_before_request` | 24.8 µs | 22.3 µs | 29.9 µs |
-| `on_before_send_headers` | 21.0 µs | 19.1 µs | 27.8 µs |
-
-These cover the JSON encode → copy into WASM → `shield_call` → decode path, not network time. The old README figure "11.89 µs/req" had no harness and has been removed. Run the script on your machine for your numbers.
-
-### Memory benchmark
-
-`python3 scripts/benchmark-zen.py` is an optional, long-running local A/B script: stock Zen 1.28b vs a profile with the `balanced` preset, shield, and slim, on identical synthetic scenarios (`idle`, `churn`, `mixed`, `privacy`). It uses isolated temp profiles and temp `HOME`/`--host-manifest-dir`, so it does not touch your real profile. Results are local observations for a whole configured profile, not a causal measurement of either extension; the earlier README table was removed because its setup was confounded (preset + extensions vs stock, single run, mismatched windows). If you publish numbers, report the script output, machine, sample count, and windows.
+---
 
 ## Repository layout
 
 ```text
-crates/zen-shield-core/   Rust core engine (#![forbid(unsafe_code)], no regex crate) + unit tests
-crates/zen-shield-wasm/   Minimal alloc/dealloc/shield_call WASM ABI over JSON
-crates/zen-slim/          CLI, profile presets, /proc PSS reader, native messaging host
-extensions/zen-shield-ext/        MV2 shield extension (background.js, wasm_bridge.js, popup.*)
-extensions/zen-slim-ext/          MV2 baseline slim extension (no experiment APIs)
-extensions/zen-slim-power-ext/    MV2 power companion (experiment API + nativeMessaging)
-scripts/                  Packaging, size check, smoke test, power installer, benchmarks
-tests/js/                 Node --test suite + VM harness + QA_MATRIX.md
-docs/                     Architecture and security notes
+crates/zen-shield-core/    Rust privacy engine (#![forbid(unsafe_code)], no regex crate)
+crates/zen-shield-wasm/    alloc/dealloc/shield_call WASM ABI over JSON
+crates/zen-slim/           portable embed/revert/audit CLI + user.js presets
+extensions/zen-shield-ext/       MV2 shield extension (background, wasm bridge, popup)
+extensions/zen-slim-ext/         MV2 tab sleeper (pure WebExtension, 10 KiB)
+scripts/                   packaging, embed wrapper, smoke test, benchmarks, visuals
+tests/js/                  Node --test suite + VM harness + QA_MATRIX.md
+docs/                      architecture, benchmark data, assets (SVG/PNG)
 ```
 
-More detail: [docs/ZEN_SHIELD_ARCHITECTURE.md](docs/ZEN_SHIELD_ARCHITECTURE.md) · security posture: [SECURITY.md](SECURITY.md) · development: [CONTRIBUTING.md](CONTRIBUTING.md).
+## Security & limitations
 
-## Security and limitations
-
-- All filtering runs locally; the only network helper is `browser.dns.resolve()` for hostnames the browser requests. No analytics, no remote config.
-- Shield permissions: `webRequest`, `webRequestBlocking`, `dns`, `tabs`, `storage`, `browsingData`, `clipboardWrite` (Copy Clean URL), `contextMenus`, `<all_urls>` (required for WebRequest). It does not register content scripts.
-- Heuristic state stores domains/timestamps locally (≤ 500 domains, 30-day expiry); no page URLs or history are stored. Config is stored in `browser.storage.local`.
-- The LAN/DNS guard fails open on unresolved hosts and timeouts as described above; do not treat it as a firewall.
-- Zen-slim Power mode weakens add-on signature enforcement for that profile and enables local experiment APIs. The native host runs with your user privileges, reads `/proc` for process-tree PSS/available RAM only, and accepts messages only from the power addon ID. Only install it from this repository's script and review the script first.
-- The URL/tracker rules are heuristics. Some tracking parameters may be missed and a few sites may need pausing (per-site Pause restores original behaviour for that host).
-- Unsigned local XPIs cannot be installed persistently in release Firefox without disabling signatures; no signed build is provided here.
-
-Report vulnerabilities privately per [SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).
+- Everything runs locally. The only network helper is `browser.dns.resolve()` for hostnames the browser itself requests. Zero telemetry, zero remote config.
+- zen-shield permissions: `webRequest`, `webRequestBlocking`, `dns`, `tabs`, `storage`, `browsingData`, `clipboardWrite` (Copy clean URL), `contextMenus`, `<all_urls>` (required for WebRequest). No content scripts. zen-slim permissions: `tabs`, `alarms`, `storage`.
+- Heuristic state stores domains/timestamps locally (≤ 500 domains, 30-day expiry); no page URLs or browsing history are stored. Config lives in `browser.storage.local`.
+- The former zen-slim Power Companion (Experiment API + native messaging host + `/proc` memory telemetry) has been **removed**. `zen-slim revert` still best-effort cleans up legacy artifacts from older installs (`~/.mozilla/native-messaging-hosts/zen_slim_host.json`, `~/.local/libexec/zen-slim-host`); `zen-slim audit` reports the profile, managed-block presence and installed extensions. No extension requests `nativeMessaging` or `experiment_apis` anymore.
+- Local unsigned installs require weakening add-on signature enforcement for that profile (see the Security note above). No Mozilla-signed build is published here.
+- Report vulnerabilities privately per [SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).

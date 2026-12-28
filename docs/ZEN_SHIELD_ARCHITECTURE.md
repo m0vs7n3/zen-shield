@@ -1,97 +1,95 @@
 # Architecture
 
-This repository ships one Rust/WASM privacy engine and a dual-mode tab sleeper. Everything runs locally; there is no server component.
+Two small products, one shared design system, no server or daemon:
 
-## Crates
+- **zen-shield**: MV2 WebExtension + Rust → WebAssembly privacy engine. Every privacy/security module and sub-option is configurable.
+- **zen-slim**: 10 KiB pure-WebExtension tab sleeper + a Rust CLI (`zen-slim embed`) that installs it and a conservative memory preset into a Zen profile's `user.js` and `extensions/`.
 
 ```text
 crates/zen-shield-core/   # Pure Rust library, #![forbid(unsafe_code)], no regex crate
   src/etld.rs             # Host/origin parsing, eTLD+1 approximation, curated First-Party Sets
-  src/lan_guard.rs        # Private/reserved IPv4+IPv6 ranges, IPv4-mapped, inet_aton forms, static CNAME suffixes
-  src/url_cleaner.rs      # Tracking-parameter stripping + known redirect unwrapping (exact/subdomain host rules)
+  src/lan_guard.rs        # Private/reserved IPv4+IPv6, IPv4-mapped, inet_aton forms, static CNAME suffixes
+  src/url_cleaner.rs      # Tracking-param stripping + redirect unwrapping (exact/subdomain host rules)
   src/heuristic.rs        # Entropy scoring (cookies, Set-Cookie, query IDs), ETag re-ID, bounded learner + TTL
-  src/headers.rs          # Sec-GPC, origin-only Referer trim, cookie header filtering
-  src/engine.rs           # ShieldEngine JSON command dispatcher (Serde), stats
+  src/headers.rs          # Sec-GPC, origin-only Referer trim
+  src/engine.rs           # ShieldEngine JSON dispatcher (Serde), config gates, stats
 crates/zen-shield-wasm/   # cdylib ABI: alloc(len) -> ptr, dealloc(ptr,len), shield_call(ptr,len) -> u64
-crates/zen-slim/          # CLI, user.js presets, /proc smaps_rollup PSS reader, native-messaging host
+crates/zen-slim/          # CLI: embed / revert / audit + user.js presets (no host, no /proc code)
+extensions/zen-shield-ext/  # MV2 shield extension (background.js, wasm_bridge.js, popup.*)
+extensions/zen-slim-ext/    # MV2 tab sleeper (background.js, popup.*; tabs/alarms/storage only)
 ```
 
-## zen-shield request pipeline
+## zen-shield
 
-`background.js` registers blocking `webRequest` listeners synchronously in MV2. Firefox suspends a matched request while a listener returns a Promise; zen-shield still keeps the warm path synchronous.
+### Request pipeline (blocking `webRequest`, MV2)
 
 ```mermaid
 flowchart LR
-    Req["onBeforeRequest (http/https/ws/wss)"] --> W1["WASM: LAN literal/private IP + URL cleaner + tracker block"]
+    Req["onBeforeRequest (http/https/ws/wss)"] --> W1["WASM: private literal + URL cleaner + tracker guard"]
     W1 -->|private literal / blocked tracker| Cancel["cancel: true"]
     W1 -->|tracking params / redirect| Redir["redirectUrl"]
     W1 -->|non-literal third-party host| DNS{"DNS cache hit?"}
     DNS -->|hit| W2["WASM: resolved IP + CNAME check"]
-    DNS -->|miss| R["single-flight browser.dns.resolve, 25 ms cap"]
-    R -->|resolved in time| Cache["cache 5 min positive (60 s negative)"] --> W2
-    R -->|timeout / error| Allow["fail open, not cached as blocked"]
-    W2 -->|private IP / known CNAME| Cancel
+    DNS -->|miss| R["single-flight browser.dns.resolve, configurable timeout (default 25 ms)"]
+    R -->|resolved in time| Cache["cache 5 min positive / 60 s negative"] --> W2
+    R -->|timeout / error| Allow["fail open, nothing cached as blocked"]
+    W2 -->|private IP (rebinding) / known CNAME| Cancel
     W2 -->|ok| Send["onBeforeSendHeaders"]
-    Send --> W3["WASM: Sec-GPC + Referer trim + cookie strip + Cookie entropy"]
+    Send --> W3["WASM: GPC + Referer trim + cookie strip + cookie/query learning"]
     W3 --> Recv["onHeadersReceived"]
     Recv --> W4["WASM: Set-Cookie handling + ETag re-ID + cookieblock strip"]
 ```
 
-Key behaviours:
+- **WASM bridge:** `wasm_bridge.js` fetches the packaged `zen_shield.wasm`, instantiates it, calls `init` with config + stored snapshot. Ready requires `ok:true` within 2000 ms; failures stay fail-open and the popup offers Retry. Corrupt stored snapshots are ignored/dropped and init retries without them.
+- **ABI:** exact-size boxed slices; the bridge validates pointer+length against `memory.buffer.byteLength`, copies in/out, always frees input and output in `finally`, catches parse errors, never retains views across calls.
+- **Granular config (schema 3):** every setting is validated in `background.js` (`BOOLEAN_CONFIG_KEYS`, `NUMBER_CONFIG_KEYS`, `LIST_CONFIG_KEYS`), clamped (`tracking_threshold` 2–5, `dns_timeout_ms` 10–250), migrated from older schemas, and passed to the core on init/update. `resetConfig` restores defaults.
+- **Core enforcement:**
+  - URL cleaner: `url_cleaner_enabled` master; `url_strip_params` and `url_unwrap_redirects` independently control parameter stripping vs redirector unwrapping. OAuth/SSO/payment/signed URLs and same-host local dev stay safe.
+  - Tracker learning: `heuristic_enabled` master; `heuristic_learn_cookies` / `_query_ids` / `_etags` / `_cname` gate each signal; `tracking_threshold` controls how many distinct first parties are needed before promotion; `strict_block_learned` promotes to Block instead of Cookieblock. Learning off never disables enforcement of existing rules.
+  - Cookie protection: `cookie_protection_enabled=false` skips Cookie/Referer and Set-Cookie stripping for cookie-blocked domains (normal Referer trimming still applies); Block-state request cancellation is unaffected.
+  - LAN/DNS guard: `lan_guard_enabled` master; `lan_block_private_ips`, `lan_block_dns_rebinding`, `lan_block_cname_cloaking` gate each check independently. Private literals are checked sync; resolved-IP/CNAME checks use the cached DNS answer with a single-flight, configurable timeout race (fail-open). Main-frame navigations are checked when the browser supplies a public initiator; direct address-bar navigation is allowed.
+  - Headers: `gpc_enabled` adds `Sec-GPC: 1`; `referer_trim_enabled` trims cross-origin Referer to origin.
+  - Stats increment only when a real mutation happened.
+- **Site data:** wipe and burn-on-close use `browser.browsingData.remove({hostnames:[host]}, {cookies, localStorage, indexedDB, serviceWorkers})`; success is reported only after the call resolves. `F9` clears cache and reloads the active HTTP(S) tab. Copy Clean URL is a context-menu action.
+- **UI messaging:** `{ok:true,data}` / `{ok:false,error:{code,message}}`; `getState`, `updateConfig`, `resetConfig`, `site {pause|resume|wipe|clearCache}`, `setDomainOverride`, `retry`. Refresh is event-driven (storage/tabs/focus); no polling.
 
-- **WASM init:** `wasm_bridge.js` fetches the packaged `zen_shield.wasm`, instantiates it, and calls `{"cmd":"init",...}`. Ready requires a response with `ok:true` within 2000 ms. A malformed stored heuristic snapshot is dropped/ignored; if init still fails the engine stays fail-open and the popup offers Retry. No request waits longer than the 2 s init bound.
-- **WASM ABI:** `alloc`/`dealloc` use exact-size boxed slices. The JS bridge validates pointer+length against `memory.buffer.byteLength`, copies to/from linear memory, always frees input and output buffers in `finally`, and catches JSON parse errors. Views are never held across calls because WASM memory can grow.
-- **DNS guard:** private/reserved IP literals are checked synchronously in WASM for every http(s)/ws/wss request, including main-frame navigations when `details.originUrl`/`documentUrl` is a public initiator (an address-bar navigation has no initiator and is allowed). Non-literal hosts use an in-memory cache (5 min / 300 s positive, `60 s` negative, 2048 entries max). On a miss, one shared `browser.dns.resolve(host, ["canonical_name"])` promise per host is raced against a 25 ms timer (timer cleared on completion). On timeout/error the request is allowed; once the answer arrives it is cached and subsequent requests are evaluated (resolved IPs + CNAME suffix list). A cache hit calls the core directly without resolving.
-- **Main-frame initiator:** `onBeforeRequest` passes `initiator_url`; core enforces the LAN/DNS guard when the initiator is a public http(s) URL. Direct navigation is allowed.
-- **Heuristic learner:** `heuristic_enabled=false` stops learning/promotion only; existing overrides, cookie-block/block state, strict blocking, and `Set-Cookie` stripping remain. Promotions are reported with `"promoted": true` and persisted by the background page (debounced) to `storage.local`; snapshots carry a 30-day TTL (using `now_ms`) and a 500-domain cap.
-- **Stats:** counters increment only when a real mutation happens (cookie removed, URL changed, Referer trimmed).
-- **Site data:** `browsingData.remove({hostnames:[host]}, {cookies, localStorage, indexedDB, serviceWorkers})`; the popup reports success only when the call resolves. Burn-on-close uses the same helper. `F9` clears the HTTP cache and reloads the active HTTP(S) tab.
-- **UI messaging:** popup ↔ background uses one envelope: `{ok:true, data}` or `{ok:false, error:{code, message}}`. `getState`, `updateConfig`, `site {pause|resume|wipe|clearCache}`, `setDomainOverride`, `retry`. Refresh is event-driven (`storage.onChanged`, `tabs.onActivated/onUpdated`, focus/visibility), not interval polling.
+### Shield popup
 
-### Shield config (storage key `config`, `schema: 2`)
+360 px, zero framework, unified light/dark tokens (see README/previous design tokens), `color-scheme: light dark`, WCAG AA contrast, focus-visible outlines, ≥32 px targets, `aria-live` status footer. Tabs: **Overview** (site card, stats, domain rules) and **Settings** (grouped cards for every config key, parent/child disabling with reasons, reset confirmation). The popup never uses inline scripts or external assets.
 
-`enabled`, `heuristic_enabled`, `lan_guard_enabled`, `url_cleaner_enabled`, `referer_trim_enabled`, `gpc_enabled`, `strict_block_learned`, `allowlist_hosts`, `burn_on_close_hosts`. Legacy keys (`ua_global`, `ua_per_domain`, `canvas_noise_hosts`) are stripped on load; wrong types are repaired to defaults.
+## zen-slim
 
-## zen-slim dual mode
+### Extension (`zen-slim-ext`, pure WebExtension)
 
-### Baseline `zen-slim-ext` (pure WebExtension)
+- Permissions: `tabs`, `alarms`, `storage`. No experiment APIs, no native messaging, no external messaging.
+- Config (`storage.local` key `config`, schema 3): `enabled` (true), `autoDiscardHidden` (true), `idleHiddenMinutes` (60, clamp 15–720), `protectPinned` (true), `protectAudible` (true), `allowlistHosts` ([]). Older schema values are preserved; missing fields take defaults.
+- A 5-minute alarm discards eligible background tabs (`!active`, `!discarded`, HTTP(S) only, not pinned/audible if protected, host not allowlisted exact-or-subdomain, `lastAccessed` older than `idleHiddenMinutes`) using `browser.tabs.discard` only when `enabled && autoDiscardHidden`.
+- Manual `action: freezeHidden` (alias `freezeOther`) uses the same eligibility. `getState` returns real tab counts (`total`, `sleeping`, `eligible`) and `lastAction`; `updateConfig` reports `storage_failed` if persistence fails.
+- Popup: header status pill ("Sleeping tabs" / "Paused"), real Total/Sleeping/Eligible tiles, "Freeze background tabs", settings (enable, idle sleep toggle + minutes, protect pinned/audible, allowlist), explicit Save with dirty tracking, `aria-live` footer. No memory gauges or telemetry.
 
-- Permissions: `tabs`, `alarms`, `storage`. No experiment APIs, no native messaging, no host.
-- Config (`storage.local` key `config`, `schema: 2`): `enabled`, `autoDiscardHidden` (default **false**), `idleHiddenMinutes` (15–720, default 60), `protectPinned`, `protectAudible`, `allowlistHosts`.
-- Manual `action: "freezeHidden"` (alias `"freezeOther"`) discards eligible background (`!active`) tabs via `tabs.discard`. Eligibility skips discarded, pinned (if protected), audible (if protected), non-http(s), and allowlisted hosts (exact or subdomain).
-- The idle alarm (5-minute period) discards tabs only when `enabled && autoDiscardHidden` and the tab has not been accessed for `idleHiddenMinutes`. `tabs.discard` itself refuses active tabs and tabs with blocking `beforeunload` handlers.
-- `getState` returns real tab counts plus a `power` block. If the power companion is absent/unavailable, `mode:"basic"`, `memory:null`; the popup shows no memory gauges.
-- Responds to the power companion's `powerPolicyRequest` with the current config, and pushes `powerPolicy` on startup/config save (best effort).
+### Zen profile embedding (`zen-slim` Rust CLI)
 
-### Power companion `zen-slim-power-ext` (opt-in)
+- `zen-slim embed [--profile PATH] [--preset balanced|aggressive] [--with-shield] [--xpi PATH] [--shield-xpi PATH] [--dry-run]` (`apply` alias).
+- Profile resolution: `--profile` → `ZEN_PROFILE_DIR` → `profiles.ini` in `~/.config/zen`, `~/.var/app/app.zen_browser.zen/.config/zen`, `~/snap/zen-browser/current/.config/zen` (prefers `Default=1` or first with `prefs.js`).
+- Writes/updates a marked managed block in `<profile>/user.js`: preset prefs (`balanced` default; `aggressive` also trims Zen animations), optional native privacy prefs with `--with-shield`, plus local-install prefs (`xpinstall.signatures.required=false`, `extensions.autoDisableScopes=0`). No `extensions.experiments.enabled`.
+- Copies `zen-slim@neonbrowser.org.xpi` (and `zen-shield@neonbrowser.org.xpi` with `--with-shield`) into `<profile>/extensions/`.
+- `revert` strips only the managed block from the current `user.js` (unrelated edits preserved; malformed unterminated block is left intact), removes copied XPIs, and best-effort cleans legacy power-companion artifacts (`~/.mozilla/native-messaging-hosts/zen_slim_host.json`, `~/.local/libexec/zen-slim-host`).
+- `audit` prints profile path, managed-block presence, and installed extensions.
 
-- Added via `scripts/zen-slim-power.py install --yes --profile-dir <profile>`. The script copies the `zen-slim` binary to `<libexec>/zen-slim-host` (entered in host mode because `argv[0]` ends with `zen-slim-host`), writes a native messaging manifest whose `allowed_extensions` is `["zen-slim-power@neonbrowser.org"]`, copies the XPI into the profile, and appends a marked `user.js` block enabling `extensions.experiments.enabled`, `xpinstall.signatures.required=false`, `extensions.autoDisableScopes=0`. `uninstall` reverses exactly those changes and preserves unrelated `user.js` lines.
-- Permissions: `tabs`, `storage`, `alarms`, `nativeMessaging`, plus `zenSlimEngine` (`getTabDetails`: minimal protection flags/PIDs/workspace, never URLs or titles; `minimizeMemory`).
-- Native host protocol (4-byte length-prefixed JSON over stdio): `{"cmd":"ping"}` → `{"ok":true,"pong":true}`; `{"cmd":"memory"}` → `{ok, browser_pss_mib, avail_mib, total_mib, pressure_some_avg10, processes}` read from `/proc` (Linux only, Zen/Firefox process trees). No page data is sent or logged.
-- `powerConfig` (`storage.local`, schema 1): `enabled` (default true), `pssCeilingMib` (default 1200, clamp 64–1,048,576), `minAvailRamMib` (default 2048). Values are accepted only if finite numbers / strict booleans.
-- Pressure tick (60 s alarm): pulls baseline policy (`powerPolicyRequest`, 400 ms timeout). If policy is unavailable or `enabled !== true`, it does nothing. It asks the host for `memory` and discards eligible tabs (max 4/tick) only if `browserPssMib > pssCeilingMib` (when ceiling > 0) or `availMib < minAvailRamMib`. Eligibility honours pinned/audible/allowlist/workspace/split-view (`zen-split` on tab, linked browser, or `.browserSidebarContainer`)/Glance/Essentials/PiP/WebRTC/beforeunload. It never discards on an idle timer.
-- External messages (sender verified as `zen-slim@neonbrowser.org`): `powerState` (requires both a working experiment API and host; otherwise `{connected:false,error:"engine_unavailable"|...,memory:null}`), `powerCompact` (`minimizeMemoryUsage`, up to 15 s from baseline), `powerPressureDiscard(config)`, `powerPolicy`.
-- On host disconnect or error, `memory` is cleared and `connected:false`; stale readings are never shown.
-
-### Slim messaging envelope
-
-`getState`, `updateConfig`, `action {freezeHidden|freezeOther|compact}`, `retry`; same `{ok, data|error}` envelope as shield. Baseline `compact` returns error `power_unavailable` unless the power companion is connected. `updateConfig` reports `storage_failed` if persistence fails.
-
-## UI system
-
-Both popups use the same tokens (360 px width; light/dark via `prefers-color-scheme`; `color-scheme: light dark`): background `#f6f7f9`/`#0e1015`, surface `#ffffff`/`#161922`, surface-2 `#eceff4`/`#1f2430`, border `#d3d8e2`/`rgba(255,255,255,.12)`, text `#14161c`/`#f0f2f7`, muted `#4b5262`/`#a3aabb`, accent `#047857`/`#34d399`, on-accent `#ffffff`/`#052e22`, success `#047857`/`#34d399`, warn `#b45309`/`#fbbf24`, danger `#b91c1c`/`#f87171`, focus `#1d4ed8`/`#7dd3fc`; radii 6/10/999 px; type 11/12/13/15 px; spacing 4/8/12/16 px. Focus-visible is a 2 px outline; minimum target ~32 px (rows 36 px, buttons 34 px). No inline scripts, no external assets, no frameworks.
+There is **no native host, no `/proc` reader, no experiment API, and no power companion** in the current tree.
 
 ## Verification and benchmarks
 
-- Rust: `cargo test --workspace` (core unit/regression tests, WASM ABI tests, zen-slim policy/proc/preset/profile/host tests).
-- JS: `npm test` runs `node --test tests/js/*.test.mjs` in a VM harness with fake `browser` APIs (background pipelines, popup rendering, ABI bridge, slim baseline/power, packaging/installer hygiene). `tests/QA_MATRIX.md` maps findings to tests/commands.
-- Browser smoke: `scripts/smoke-zen.py [--power]` sideloads packaged XPIs into a temp profile, launches headless Zen/Firefox-ESR, verifies active addons and absence of extension JS errors in logs.
-- Latency: `scripts/bench-latency.mjs` loads the built WASM and measures the synchronous JSON roundtrip path (N/avg/p50/p95), failing on any error or extreme p95.
-- Memory: `scripts/benchmark-zen.py` runs isolated whole-profile A/B scenarios (stock vs balanced preset + extensions). It is a local observation tool, not a product guarantee; it never writes to the real `$HOME`.
+- Rust: `cargo test --workspace` (core config/toggles/URL/LAN/heuristic tests, WASM ABI tests, CLI embed/revert/profile tests).
+- JS: `npm test` runs `node --test tests/js/*.test.mjs` in a VM harness with fake `browser` APIs and DOM; covers background pipelines, popup controls/gating, ABI bridge, slim baseline, repo/packaging hygiene. `tests/QA_MATRIX.md` maps findings to checks.
+- Browser smoke: `scripts/smoke-zen.py` sideloads packaged XPIs into a throwaway HOME/profile, launches headless Zen or Firefox ESR, verifies addons active and no extension JS errors.
+- Latency: `scripts/bench-latency.mjs` (6 cases, `--json`) → `docs/benchmarks/latency.json` → `scripts/render-charts.mjs` → `docs/assets/bench-latency.svg`.
+- Memory: `scripts/benchmark-zen.py` runs stock vs slim-embedded profile inside an isolated temp HOME/profile (no real profile touched), with `--json-out`; results are local synthetic observations.
+- Visuals: `scripts/render-visuals.mjs` screenshots the real popups with mocked state (Chromium + playwright-core) and composes `docs/assets/showcase.png`.
 
 ## Known limitations
 
-- DNS/CNAME guard is best effort (first-seen hostname DNS miss fails open after 25 ms; static CNAME suffix list; in-memory cache).
-- URL cleaning/tracker learning are heuristics; per-site pause is the escape hatch.
-- The power companion relies on a Zen-specific Experiment API and Linux `/proc`; elsewhere only Basic mode works.
-- Local unsigned installs require profile prefs as described in the README; Power mode additionally lowers add-on signature/experiment protections for that profile.
+- DNS/CNAME guard is best effort (first-seen hostname fails open after the configured wait; static CNAME suffix list; in-memory cache).
+- URL cleaning/tracker learning are heuristics; **Pause on this site** is the escape hatch.
+- Embedding unsigned local add-ons requires `xpinstall.signatures.required=false` + `extensions.autoDisableScopes=0` for that profile; this weakens add-on signature enforcement for the whole profile.
+- The `balanced`/`aggressive` user.js presets change real Zen/Firefox memory/telemetry prefs; review them with `--dry-run` and revert with `zen-slim revert`.

@@ -52,6 +52,10 @@ node --check scripts/*.mjs
 node scripts/bench-latency.mjs
 node scripts/bench-latency.mjs --n 500 --json
 
+# Regenerate README visuals/charts (visuals need playwright-core + Chromium; CHROMIUM_PATH overrides)
+npm run charts
+npm run visuals
+
 # Headless smoke test with packaged shield + slim XPIs
 python3 scripts/smoke-zen.py                 # auto-detects zen-browser, then firefox
 python3 scripts/smoke-zen.py --browser firefox   # needs ESR/Dev Edition/Nightly for unsigned sideloads
@@ -120,7 +124,12 @@ profile or first with `prefs.js`). Use `--dry-run` to inspect planned changes.
   `$HOME` or profile. Both arms use identical settle/CPU measurement windows; pass
   `--json-out PATH` for structured results
   `{meta, scenarios:{name:{stock:{...},slim:{...}}}}`. Results are synthetic local
-  observations, not a general performance guarantee.
+  observations, not a general performance guarantee. The `privacy` scenario is a
+  proxy-lab memory workload only; zen-shield is not installed in either arm.
+- `npm run charts` turns `docs/benchmarks/latency.json` / `memory.json` plus built
+  artifact sizes into the README SVG charts. `npm run visuals` screenshots the real
+  popups with a mocked `browser` API (needs a local Chromium binary or
+  `CHROMIUM_PATH`).
 
 ## Guidelines
 
