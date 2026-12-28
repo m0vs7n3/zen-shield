@@ -316,6 +316,42 @@ function isLiteralHost(host) {
   return false;
 }
 
+function isPlainObject(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.prototype.toString.call(value) === "[object Object]"
+  );
+}
+
+function isValidSnapshotShape(value) {
+  if (!isPlainObject(value)) return false;
+  if (
+    Object.prototype.hasOwnProperty.call(value, "domains") &&
+    value.domains !== undefined &&
+    !isPlainObject(value.domains)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function clearStoredSnapshot() {
+  storedSnapshot = null;
+  try {
+    if (browser.storage && browser.storage.local) {
+      if (typeof browser.storage.local.remove === "function") {
+        await browser.storage.local.remove("heuristicSnapshot");
+      } else if (typeof browser.storage.local.set === "function") {
+        await browser.storage.local.set({ heuristicSnapshot: null });
+      }
+    }
+  } catch (_e) {
+    // Snapshot cleanup must never block init.
+  }
+}
+
 async function loadStoredConfig() {
   let stored = null;
   try {
@@ -323,12 +359,19 @@ async function loadStoredConfig() {
   } catch (_e) {
     stored = null;
   }
-  if (stored && typeof stored === "object") {
-    storedSnapshot = stored.heuristicSnapshot || null;
-    if (storedSnapshot && storedSnapshot.domains && typeof storedSnapshot.domains === "object") {
-      for (const domain of Object.keys(storedSnapshot.domains).slice(0, MAX_KNOWN_DOMAINS)) {
-        addSeenDomain(domain);
+  if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    const rawSnapshot = stored.heuristicSnapshot;
+    if (rawSnapshot == null) {
+      storedSnapshot = null;
+    } else if (isValidSnapshotShape(rawSnapshot)) {
+      storedSnapshot = rawSnapshot;
+      if (isPlainObject(rawSnapshot.domains)) {
+        for (const domain of Object.keys(rawSnapshot.domains).slice(0, MAX_KNOWN_DOMAINS)) {
+          addSeenDomain(domain);
+        }
       }
+    } else {
+      await clearStoredSnapshot();
     }
     const raw = stored.config;
     const migrated = migrateConfig(raw);
@@ -341,6 +384,7 @@ async function loadStoredConfig() {
       }
     }
   } else {
+    storedSnapshot = null;
     config = migrateConfig(null);
   }
 }
@@ -385,12 +429,33 @@ function beginInit() {
       await configLoadedPromise;
       await initShieldWasm();
       if (gen !== initAttempt || closed) return;
-      const res = shieldCallSync({
+      let snapshot = null;
+      if (storedSnapshot != null) {
+        if (isValidSnapshotShape(storedSnapshot)) {
+          snapshot = storedSnapshot;
+        } else {
+          await clearStoredSnapshot();
+          if (gen !== initAttempt || closed) return;
+        }
+      }
+      let res = shieldCallSync({
         cmd: "init",
         config: coreConfig(),
-        snapshot: storedSnapshot || null,
+        snapshot: snapshot || null,
       });
       if (gen !== initAttempt || closed) return;
+      if ((!res || res.ok !== true) && snapshot) {
+        // A bad/incompatible snapshot must never brick Shield: clear it and
+        // retry once without any snapshot.
+        await clearStoredSnapshot();
+        if (gen !== initAttempt || closed) return;
+        res = shieldCallSync({
+          cmd: "init",
+          config: coreConfig(),
+          snapshot: null,
+        });
+        if (gen !== initAttempt || closed) return;
+      }
       if (res && res.ok === true) {
         wasmReady = true;
         wasmError = null;
@@ -1001,22 +1066,15 @@ async function setupContextMenus() {
   }
 }
 
-function formatHostForOrigin(host) {
-  return host.includes(":") ? `[${host}]` : host;
-}
-
 async function wipeOriginData(host) {
-  const formatted = formatHostForOrigin(host);
-  const dataTypes = {
-    cookies: true,
-    localStorage: true,
-    indexedDB: true,
-    serviceWorkers: true,
-    cacheStorage: true,
-  };
-  const origins = [`http://${formatted}`, `https://${formatted}`];
-  await Promise.all(
-    origins.map((origin) => browser.browsingData.remove({ origins: [origin] }, dataTypes))
+  await browser.browsingData.remove(
+    { hostnames: [host] },
+    {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    }
   );
 }
 
