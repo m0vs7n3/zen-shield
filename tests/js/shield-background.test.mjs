@@ -834,6 +834,146 @@ describe("zen-shield background: promoted persistence", () => {
 });
 
 describe("zen-shield background: DNS guard", () => {
+  test("both DNS sub-toggles off: zero dns.resolve calls, no timers, no core on_dns_resolved; literal guard stays sync", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    let beforeRequestCalls = 0;
+    let dnsDecisionCalls = 0;
+    withCore(h, {
+      on_before_request: (req) => {
+        beforeRequestCalls++;
+        return {
+          ok: true,
+          before_request: req.url.includes("127.0.0.1") ? { cancel: true } : {},
+        };
+      },
+      on_dns_resolved: () => {
+        dnsDecisionCalls++;
+        return { ok: true, before_request: { cancel: true } };
+      },
+    });
+    let dnsCalls = 0;
+    h.dnsHandler = async () => {
+      dnsCalls++;
+      return { addresses: ["127.0.0.1"], canonicalName: "" };
+    };
+    const upd = await h.sendMessage({
+      type: "updateConfig",
+      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+    });
+    assert.equal(upd.ok, true);
+    assert.equal(upd.data.config.lan_block_dns_rebinding, false);
+    assert.equal(upd.data.config.lan_block_cname_cloaking, false);
+    assert.equal(h.clock.pending().length, 0, "no timer before request");
+
+    const res = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "both-off" }));
+    assert.ok(!res || res.cancel !== true, "non-literal target allowed when both DNS sub-guards off");
+    assert.equal(dnsCalls, 0, "browser.dns.resolve not called");
+    assert.equal(h.dnsCalls.length, 0, "no DNS call recorded");
+    assert.equal(dnsDecisionCalls, 0, "core on_dns_resolved not called");
+    assert.equal(beforeRequestCalls, 1, "core before_request still evaluated");
+    assert.equal(h.clock.pending().length, 0, "no pending DNS timeout timer/delay");
+
+    // Literal/private checks remain synchronous through core even with DNS sub-guards off.
+    const literal = await h.fireWebRequest(
+      "onBeforeRequest",
+      subresource({ requestId: "both-off-literal", url: "http://127.0.0.1/admin", originUrl: "https://site.test/" })
+    );
+    assert.equal(literal && literal.cancel, true, "literal private target still blocked synchronously");
+    assert.equal(beforeRequestCalls, 2);
+    assert.equal(dnsCalls, 0);
+    assert.equal(dnsDecisionCalls, 0);
+    assert.equal(h.clock.pending().length, 0, "literal checks create no DNS timer");
+  });
+
+  test("either DNS sub-toggle on resolves and can block", async () => {
+    for (const patch of [
+      { lan_block_dns_rebinding: true, lan_block_cname_cloaking: false },
+      { lan_block_dns_rebinding: false, lan_block_cname_cloaking: true },
+    ]) {
+      const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+      await h.flush();
+      let dnsDecisionCalls = 0;
+      withCore(h, {
+        on_dns_resolved: () => {
+          dnsDecisionCalls++;
+          return { ok: true, before_request: { cancel: true } };
+        },
+      });
+      h.dnsHandler = async () => ({
+        addresses: ["127.0.0.1"],
+        canonicalName: "cloak.tracker.test",
+      });
+      await h.sendMessage({ type: "updateConfig", patch });
+      const res = await h.fireWebRequest(
+        "onBeforeRequest",
+        subresource({ requestId: `one-on-${patch.lan_block_dns_rebinding}` })
+      );
+      assert.equal(res && res.cancel, true, `resolved DNS blocks for ${JSON.stringify(patch)}`);
+      assert.equal(h.dnsCalls.length, 1, "dns.resolve called when either sub-toggle is on");
+      assert.equal(dnsDecisionCalls, 1, "core on_dns_resolved called");
+      assert.equal(h.clock.pending().length, 0, "timer cleared");
+    }
+  });
+
+  test("cached DNS entry is ignored when both DNS sub-toggles are turned off", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    let dnsDecisionCalls = 0;
+    let cancelNext = false;
+    withCore(h, {
+      on_dns_resolved: () => {
+        dnsDecisionCalls++;
+        return { ok: true, before_request: cancelNext ? { cancel: true } : {} };
+      },
+    });
+    let dnsCalls = 0;
+    h.dnsHandler = async () => {
+      dnsCalls++;
+      return { addresses: ["93.184.216.34"], canonicalName: "" };
+    };
+    // Prime the cache with both sub-guards on.
+    await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "prime" }));
+    assert.equal(dnsCalls, 1, "cache primed");
+    assert.equal(dnsDecisionCalls, 1, "core called on cache-miss path");
+    await h.sendMessage({
+      type: "updateConfig",
+      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+    });
+    cancelNext = true; // would cancel if cached entry were still applied
+    const res = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "cached-ignored" }));
+    assert.ok(!res || res.cancel !== true, "cached entry not applied with both sub-toggles off");
+    assert.equal(dnsCalls, 1, "no extra dns.resolve for cached entry");
+    assert.equal(dnsDecisionCalls, 1, "core on_dns_resolved not called for ignored cache");
+    assert.equal(h.clock.pending().length, 0, "no timers");
+  });
+
+  test("both DNS sub-toggles off skips core on_dns_resolved even when a negative cache entry exists", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    let dnsDecisionCalls = 0;
+    withCore(h, {
+      on_dns_resolved: () => {
+        dnsDecisionCalls++;
+        return { ok: true, before_request: { cancel: true } };
+      },
+    });
+    h.dnsHandler = async () => ({ addresses: [], canonicalName: "" });
+    // First resolve creates a negative cache entry.
+    await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "neg" }));
+    assert.equal(dnsDecisionCalls, 1);
+    assert.equal(h.dnsCalls.length, 1);
+    await h.sendMessage({
+      type: "updateConfig",
+      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+    });
+    const res = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "neg-off" }));
+    assert.ok(!res || res.cancel !== true);
+    assert.equal(h.dnsCalls.length, 1, "negative cache does not trigger resolve");
+    assert.equal(dnsDecisionCalls, 1, "core on_dns_resolved skipped for negative cache when both off");
+    assert.equal(h.clock.pending().length, 0);
+  });
+
   test("cache hit skips dns.resolve and still runs core on_dns_resolved", async () => {
     const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
     await h.flush();

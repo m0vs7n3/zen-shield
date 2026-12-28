@@ -8,7 +8,7 @@ in Goal 2; slim is a pure WebExtension plus `zen-slim embed`.
 
 | Check | Command |
 | --- | --- |
-| JS suite (130 tests) | `node --test tests/js/*.test.mjs` or `npm test` |
+| JS suite (136 tests) | `node --test tests/js/*.test.mjs` or `npm test` |
 | JS/extension lint | `npm run lint` |
 | Rust suite | `PATH=/usr/bin:$PATH cargo test --workspace` |
 | Python/shell syntax | included in `repo-hygiene.test.mjs`; also `python3 -m py_compile scripts/*.py && bash -n scripts/*.sh` |
@@ -24,11 +24,11 @@ Automated JS inventory (all passing currently):
 
 - `tests/js/harness.mjs` — dependency-free vm loader, fake `browser`, DOM parser,
   fake clock, fake WASM/ABI protocol, native port/tab mocks.
-- `tests/js/shield-background.test.mjs` — 49 tests
+- `tests/js/shield-background.test.mjs` — 53 tests
 - `tests/js/shield-popup.test.mjs` — 26 tests
 - `tests/js/shield-wasm-bridge.test.mjs` — 8 tests
 - `tests/js/slim-baseline.test.mjs` — 35 tests
-- `tests/js/repo-hygiene.test.mjs` — 10 tests
+- `tests/js/repo-hygiene.test.mjs` — 12 tests
 - `tests/js/core-fixtures.test.mjs` — 2 tests
 
 Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspace`
@@ -46,7 +46,7 @@ Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspac
 | `getState` returns full config, enabled, host/isHttp, paused/burn, stats aggregation, domains | `shield-background.test.mjs` state shape/domain/pause/resume tests | — |
 | Core receives full config flags on init/update (incl. new toggles/threshold) | `shield-background.test.mjs` "core init/update receive full config flags..." | — |
 | Config update storage failure surfaces `storage_failed`/`config_failed`, old config kept | `shield-background.test.mjs` updateConfig storage failure test | — |
-| DNS race uses configured `dns_timeout_ms` (small 10ms, large 100ms, stored startup 15ms), timers cleared, fail-open, single-flight, negative cache, blocked cancel | `shield-background.test.mjs` DNS suite (9 tests) | Rust `lan_guard::tests::*`, `engine::tests::main_frame_dns_guard_requires_public_initiator` |
+| DNS race uses configured `dns_timeout_ms` (small 10ms, large 100ms, stored startup 15ms), timers cleared, fail-open, single-flight, negative cache, blocked cancel; both `lan_block_dns_rebinding` and `lan_block_cname_cloaking` off -> zero `dns.resolve`, no timers/core `on_dns_resolved`, cached/negative entries ignored, literal guard stays sync; either sub-toggle on resolves and blocks | `shield-background.test.mjs` DNS suite (13 tests) | Rust `lan_guard::tests::*`, `engine::tests::main_frame_dns_guard_requires_public_initiator` |
 | Init lifecycle: ready only on `ok:true`, timeout 2000ms, fail-open, retry re-init, no polling | `shield-background.test.mjs` init lifecycle, no polling tests | — |
 | Corrupt stored snapshot shape dropped/cleared; valid snapshot retained; core init failure with snapshot retried once with `snapshot:null` -> ready | `shield-background.test.mjs` snapshot recovery suite; Rust `engine::tests::init_tolerates_all_malformed_snapshots_and_stays_usable`, `init_still_imports_valid_snapshot`, `import_state_rejects_malformed_without_corrupting_state` | — |
 | Promoted learning (`promoted:true`) persists exported snapshot | `shield-background.test.mjs` promoted persistence tests; Rust `engine::tests::promoted_true_on_learning_across_all_three_commands`, `export_state_trims_old_records_and_caps_domains` | — |
@@ -82,7 +82,7 @@ Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspac
 | Manual freezeHidden (alias freezeOther) discards eligible non-active background tabs (`tab.hidden` ignored), respects pinned/audible/allowlist, active/discarded never touched, counts/lastAction, no power mode | `slim-baseline.test.mjs` manual freeze suite (4 tests) | — |
 | Message envelopes getState/updateConfig/action/retry; no power fields; no external listener or outgoing extension messages; unknown/compact actions error cleanly | `slim-baseline.test.mjs` messages/action tests | — |
 | Popup: "Zen Slim" header, status pill "Sleeping tabs"/"Paused", real Total/Sleeping/Eligible tiles, primary "Freeze background tabs", no power/gauge/compact/memory UI; settings enabled/auto-discard/idle minutes 15–720/protect pinned/audible/allowlist/save; dirty edits preserved across refresh; save sends full patch without overwriting unrelated fields; invalid host toast; storage error toast; failed getState banner + Retry; no polling; no inline script/ids resolve | `slim-baseline.test.mjs` popup suite (11 tests) | Manual light/dark visual check |
-| Rust CLI embed/revert: `embed` copies XPI, writes managed block with unsigned prefs (no experiments pref), idempotent, dry-run, preserves unrelated prefs; `revert` removes block/XPI/legacy host artifacts; profile discovery via explicit/env/profiles.ini candidates/flatpak/snap/install sections; presets balanced/aggressive | `PATH=/usr/bin:$PATH cargo test -p zen-slim profile presets` — tests `embed_creates_managed_block_copies_xpi_and_is_idempotent`, `dry_run_does_not_touch_profile`, `revert_preserves_unrelated_edits_and_removes_xpis_and_legacy_artifacts`, `revert_removes_empty_user_js_and_power_xpi`, `resolve_profile_prefers_explicit_then_env`, `discovers_default_profile_from_profiles_ini_candidates`, `discovers_first_profile_with_prefs_when_no_default_flag`, `discovers_flatpak_snap_and_install_sections`, `missing_profiles_ini_is_a_clear_error`, `embedded_slim_block_has_unsigned_prefs_without_experiments`, `shield_block_adds_native_privacy_prefs`, `merge_and_strip_preserve_user_lines`, `malformed_unterminated_block_is_left_intact`, `end_marker_without_start_is_untouched` | `bash scripts/embed-zen-slim.sh --profile <temp-profile>` then `target/release/zen-slim revert --profile <temp>` |
+| Rust CLI embed/revert: `embed` copies XPI, writes managed block with unsigned prefs (no experiments pref), idempotent, dry-run, preserves unrelated prefs; refuses nonexistent profile and unterminated managed block (leaves user.js untouched); `revert` removes block/XPI/legacy host artifacts and safely no-ops on malformed blocks; quoted `profiles.ini` Path/Default resolve; profile discovery via explicit/env/profiles.ini candidates/flatpak/snap/install sections; presets balanced/aggressive | `repo-hygiene.test.mjs` "CLI rejects nonexistent profile..." (spawns actual `zen-slim` binary with temp HOME/profile when built); `PATH=/usr/bin:$PATH cargo test -p zen-slim profile presets` — tests `embed_creates_managed_block_copies_xpi_and_is_idempotent`, `dry_run_does_not_touch_profile`, `revert_preserves_unrelated_edits_and_removes_xpis_and_legacy_artifacts`, `revert_removes_empty_user_js_and_power_xpi`, `resolve_profile_prefers_explicit_then_env`, `discovers_default_profile_from_profiles_ini_candidates`, `discovers_first_profile_with_prefs_when_no_default_flag`, `discovers_flatpak_snap_and_install_sections`, `missing_profiles_ini_is_a_clear_error`, `embedded_slim_block_has_unsigned_prefs_without_experiments`, `shield_block_adds_native_privacy_prefs`, `merge_and_strip_preserve_user_lines`, `malformed_unterminated_block_is_left_intact`, `end_marker_without_start_is_untouched` | `bash scripts/embed-zen-slim.sh --profile <temp-profile>` then `target/release/zen-slim revert --profile <temp>` |
 | Embed script exists/executable, runs `package-slim.sh`/`zen-slim embed`, bash -n clean | `repo-hygiene.test.mjs` packaging/bash -n tests | `bash scripts/embed-zen-slim.sh --help`? (script passes args to CLI) |
 
 ## D. Packaging, benchmark, latency, CI
@@ -91,7 +91,8 @@ Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspac
 | --- | --- | --- |
 | Package scripts `package-shield.sh`/`package-ext.sh`/`package-slim.sh` exist, executable embed, no `--offline`; baseline zip omits experiment-apis; power scripts/dirs deleted | `repo-hygiene.test.mjs` packaging/removal tests | `bash scripts/package-shield.sh && bash scripts/package-ext.sh` |
 | Package.json test/lint wired, no power scripts or offline; all shell scripts `bash -n`; all Python scripts py_compile | `repo-hygiene.test.mjs` | `python3 -m py_compile scripts/*.py && bash -n scripts/*.sh` |
-| benchmark-zen.py: no Path.home/host-manifest-dir/power refs; uses `zen-slim embed`, temp profile/HOME isolation, `--scenarios`, `--json-out`; `--help` touches no HOME | `repo-hygiene.test.mjs` benchmark tests | `python3 scripts/benchmark-zen.py --help`; full run with `--json-out` |
+| benchmark-zen.py: no Path.home/host-manifest-dir/power refs; uses `zen-slim embed`, temp profile/HOME isolation, `--scenarios`, `--json-out`; no misleading privacy request-check FAIL table; proxy-lab memory-load note present; `--help` touches no HOME | `repo-hygiene.test.mjs` benchmark tests (source assertions + temp HOME --help) | `python3 scripts/benchmark-zen.py --help`; full run with `--json-out` |
+| README memory/benchmark sections; `docs/benchmarks/latency.json` + `memory.json` valid JSON with expected shapes; README image refs and visual assets exist/nonempty | `repo-hygiene.test.mjs` "README memory/benchmark sections, benchmark JSON files and assets are consistent" | Manual docs/chart regeneration with `npm run charts` |
 | bench-latency.mjs `--json` shape `{meta:{n,wasm_bytes,node},cases:[{name,avg_us,p50_us,p95_us}]}` with >=6 cases covering on_before_request (x2), on_before_send_headers, on_headers_received, clean_url, on_dns_resolved | `repo-hygiene.test.mjs` "bench-latency.mjs --json emits..." spawns real script with `--n 5 --json` | `node scripts/bench-latency.mjs --n 500 --json` |
 | smoke-zen.py no `--power`/power refs, expects shield+slim addon ids, temp HOME/profile | `repo-hygiene.test.mjs` smoke/CI test | `python3 scripts/smoke-zen.py` |
 | CI references valid scripts/files, runs cargo test/npm test/smoke, no power refs; CONTRIBUTING/scripts contain no removed power tooling refs | `repo-hygiene.test.mjs` smoke/CI/refs test | — |
@@ -115,5 +116,7 @@ Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspac
 - Slim Rust tests now cover embed/revert/profile discovery/presets; deleted `host`/`proc_mem`/`policy` tests are gone with their modules.
 - JS core fixtures are static cross-links because Node cannot execute the Rust core
   without a built wasm artifact; runtime behavior is asserted by `cargo test`.
+- JS CLI regression tests spawn the built `target/{release,debug}/zen-slim` binary when
+  available (skipped otherwise; Rust profile tests always run in `cargo test`).
 - Browser-level timing/rendering is covered by `scripts/smoke-zen.py` and manual QA,
   not a browser automation dependency.
