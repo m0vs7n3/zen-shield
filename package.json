@@ -1,0 +1,22 @@
+{
+  "name": "zen-shield-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Build, lint, and test tooling for zen-shield and zen-slim",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "lint": "eslint extensions tests/js scripts/*.mjs",
+    "lint:ext": "npm run lint:ext:shield && npm run lint:ext:slim",
+    "lint:ext:shield": "web-ext lint --source-dir extensions/zen-shield-ext --ignore-files dist/** zen_shield.wasm",
+    "lint:ext:slim": "web-ext lint --source-dir extensions/zen-slim-ext --ignore-files dist/** experiment-apis/**",
+    "test": "node --test tests/js/*.test.mjs"
+  },
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "web-ext": "10.10.0"
+  }
+}

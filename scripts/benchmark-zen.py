@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Live apples-to-apples benchmark: Stock Zen 1.28b vs Our Optimized Zen Build
-(zen-slim balanced preset + zen-slim v0.2 + zen-shield v0.1 + native privacy prefs).
+"""Live apples-to-apples benchmark: Stock Zen 1.28b vs the configured profile
+(zen-slim balanced preset + zen-slim extension + zen-shield + native privacy prefs).
+
+Both arms use the same browser binary and identical scenario parameters; only the
+prepared profile differs. The opt profile is prepared with an isolated HOME and a
+temp --host-manifest-dir so running the benchmark never mutates the user's $HOME.
+Results are local synthetic scenarios, not a general performance guarantee.
 
 Scenarios (all run sequentially, never touching port 8080):
   1. idle    — 1 blank tab (60 s settle, 20 s CPU window)
   2. churn   — 10 tabs x (60 MiB transient JS/DOM garbage + 20 MiB retained), 35 s settle
   3. mixed   — 2 x 220 MiB heavy tabs + 8 x 15 MiB light tabs, 35 s settle
   4. privacy — local proxy lab (URL cleaner, redirect unwrap, LAN/WS port-scan guard,
-               4-site high-entropy tracker chain), 20 s settle
+               4-site high-entropy tracker chain), 18 s settle
 """
 
 import argparse
@@ -246,23 +251,46 @@ def prepare_profile(mode: str, urls: list, extra_prefs: str = ""):
         f.write(extra_prefs)
 
     if mode == "opt":
+        if not os.path.isfile(ZEN_SLIM):
+            raise SystemExit(
+                f"error: zen-slim release binary not found: {ZEN_SLIM}\n"
+                "       Run: cargo build --release --bin zen-slim"
+            )
+        for label, path in (("zen-slim XPI", SLIM_XPI), ("zen-shield XPI", SHIELD_XPI)):
+            if not os.path.isfile(path):
+                raise SystemExit(
+                    f"error: {label} not found: {path}\n"
+                    "       Run ./scripts/package-ext.sh and ./scripts/package-shield.sh"
+                )
+        # Isolate HOME and redirect the host manifest dir into the temp profile so
+        # zen-slim apply never writes ~/.local/libexec or ~/.mozilla/native-messaging-hosts.
+        sandbox_home = os.path.join(prof, "home")
+        host_manifest_dir = os.path.join(prof, "native-messaging-hosts")
+        os.makedirs(sandbox_home, exist_ok=True)
+        os.makedirs(host_manifest_dir, exist_ok=True)
+        apply_env = os.environ.copy()
+        apply_env["HOME"] = sandbox_home
         subprocess.run(
             [
                 ZEN_SLIM, "apply", "--profile", prof, "--preset", "balanced",
                 "--with-extension", "--xpi", SLIM_XPI,
                 "--with-shield", "--shield-xpi", SHIELD_XPI,
+                "--host-manifest-dir", host_manifest_dir,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
+            env=apply_env,
         )
         # Re-apply test-only overrides after managed block (e.g., https_only_mode for local HTTP servers)
         if extra_prefs:
             with open(os.path.join(prof, "user.js"), "a") as f:
                 f.write(extra_prefs)
         # Warm launch to activate sideloaded extensions before timed measurement
+        warm_env = os.environ.copy()
+        warm_env["HOME"] = sandbox_home
         proc = subprocess.Popen(
             ["zen-browser", "--new-instance", "--profile", prof, "--no-remote"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=warm_env, start_new_session=True,
         )
         time.sleep(9)
         stop_proc(proc)
@@ -464,7 +492,7 @@ def main():
             )
 
     print("\n## Head-to-Head Benchmark Summary\n")
-    print("| Scenario | Build | Total (PSS+Swap) | USS | RSS | Procs | CPU % | Delta vs Stock |")
+    print("| Scenario | Profile | Total (PSS+Swap) | USS | RSS | Procs | CPU % | Difference vs Stock |")
     print("|---|---|---:|---:|---:|---:|---:|---:|")
     for sc in scenarios:
         st = results.get((sc, "stock"))
@@ -478,7 +506,7 @@ def main():
             diff = op["total_mib"] - st["total_mib"]
             pct = (diff / st["total_mib"] * 100.0) if st["total_mib"] > 0 else 0.0
             print(
-                f"| `{sc}` | **Our Build** | **{op['total_mib']:.1f} MiB** | **{op['uss_mib']:.1f} MiB** | "
+                f"| `{sc}` | **Configured** (preset + zen-slim + zen-shield) | **{op['total_mib']:.1f} MiB** | **{op['uss_mib']:.1f} MiB** | "
                 f"**{op['rss_mib']:.1f} MiB** | **{op['procs']}** | **{op['cpu_pct']:.1f}%** | "
                 f"**{diff:+.1f} MiB ({pct:+.1f}%)** |"
             )
@@ -486,12 +514,12 @@ def main():
     if ("privacy", "stock") in results and ("privacy", "opt") in results:
         sp = results[("privacy", "stock")]["privacy"]
         op = results[("privacy", "opt")]["privacy"]
-        print("\n## Privacy Enforcement Comparison (`privacy` scenario)\n")
-        print("| Check | Stock Zen `1.28b` | Our Build (`zen-shield`) |")
+        print("\n## Privacy Lab Observations (`privacy` scenario, local proxy lab)\n")
+        print("| Check | Stock Zen `1.28b` | Configured (preset + zen-slim + zen-shield) |")
         print("|---|---|---|")
         print(f"| Tracking params stripped (`utm_source`/`fbclid`) | {'PASS' if sp['dirty_clean'] else 'FAIL'} | {'PASS' if op['dirty_clean'] else 'FAIL'} |")
         print(f"| Redirector unwrapped (`google.com/url`) | {'PASS' if sp['redir_clean'] else 'FAIL'} | {'PASS' if op['redir_clean'] else 'FAIL'} |")
-        print(f"| LAN/WS port-scan hits reaching `127.0.0.1` | {sp['lan_hits']} (leaked) | {op['lan_hits']} (blocked) |")
+        print(f"| LAN/WS requests reaching `127.0.0.1` | {sp['lan_hits']} | {op['lan_hits']} |")
         print(f"| `Sec-GPC: 1` requests sent | {sp['gpc_hits']} | {op['gpc_hits']} |")
         print(f"| Site-4 tracker `Referer` header | `{sp['s4_ref']}` | `{op['s4_ref']}` |")
 
