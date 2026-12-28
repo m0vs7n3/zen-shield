@@ -218,6 +218,41 @@ pub fn check_literal_request(origin_url: &str, target_url: &str) -> Option<LanBl
     Some(LanBlockReason::PrivateLiteral)
 }
 
+/// DNS-rebinding check only: a public page resolving a public domain to a
+/// private/loopback IP.
+pub fn check_dns_rebinding(
+    origin_url: &str,
+    target_url: &str,
+    resolved_ips: &[String],
+) -> Option<LanBlockReason> {
+    let origin_host = extract_host(origin_url)?;
+    let target_host = extract_host(target_url)?;
+    if !is_private_or_loopback_host(&origin_host)
+        && !is_private_or_loopback_host(&target_host)
+        && resolved_ips.iter().any(|ip| is_private_or_loopback_ip(ip))
+    {
+        return Some(LanBlockReason::DnsRebinding);
+    }
+    None
+}
+
+/// Known cloaked tracker CNAME check only (third-party or cloaked subdomains).
+pub fn check_cname_cloaking(
+    origin_url: &str,
+    target_url: &str,
+    cname: Option<&str>,
+) -> Option<LanBlockReason> {
+    let c = cname?;
+    let origin_host = extract_host(origin_url)?;
+    let target_host = extract_host(target_url)?;
+    if is_blocked_cname_target(&origin_host, c)
+        && (is_third_party(&origin_host, &target_host) || is_third_party(&target_host, c))
+    {
+        return Some(LanBlockReason::CloakedTrackerCname);
+    }
+    None
+}
+
 /// Check resolved DNS IPs and canonical name for DNS rebinding or CNAME-cloaked trackers.
 pub fn check_dns_result(
     origin_url: &str,
@@ -225,27 +260,8 @@ pub fn check_dns_result(
     resolved_ips: &[String],
     cname: Option<&str>,
 ) -> Option<LanBlockReason> {
-    let origin_host = extract_host(origin_url)?;
-    let target_host = extract_host(target_url)?;
-
-    // DNS-rebinding guard: public page resolving a public domain to a private/loopback IP
-    if !is_private_or_loopback_host(&origin_host)
-        && !is_private_or_loopback_host(&target_host)
-        && resolved_ips.iter().any(|ip| is_private_or_loopback_ip(ip))
-    {
-        return Some(LanBlockReason::DnsRebinding);
-    }
-
-    // Known cloaked tracker CNAME check (only on 3rd-party or cloaked subdomains)
-    if let Some(c) = cname {
-        if is_blocked_cname_target(&origin_host, c)
-            && (is_third_party(&origin_host, &target_host) || is_third_party(&target_host, c))
-        {
-            return Some(LanBlockReason::CloakedTrackerCname);
-        }
-    }
-
-    None
+    check_dns_rebinding(origin_url, target_url, resolved_ips)
+        .or_else(|| check_cname_cloaking(origin_url, target_url, cname))
 }
 
 #[cfg(test)]

@@ -17,5 +17,8 @@ pub use engine::{ShieldConfig, ShieldEngine, ShieldStats};
 pub use etld::{are_same_first_party_set, etld_plus_one, extract_host, is_third_party};
 pub use headers::HeaderMutation;
 pub use heuristic::{HeuristicLearner, TrackerState, TrackingSignals};
-pub use lan_guard::{is_private_or_loopback_host, is_private_or_loopback_ip, LanBlockReason};
-pub use url_cleaner::{clean_url, CleanResult};
+pub use lan_guard::{
+    check_cname_cloaking, check_dns_rebinding, is_private_or_loopback_host,
+    is_private_or_loopback_ip, LanBlockReason,
+};
+pub use url_cleaner::{clean_url, clean_url_with_options, CleanResult};

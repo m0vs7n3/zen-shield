@@ -305,10 +305,30 @@ fn strip_amazon_ref_path(host: &str, path: &str) -> (String, bool) {
 
 /// Clean tracking query parameters and unwrap safe redirectors from `raw_url`.
 pub fn clean_url(raw_url: &str) -> CleanResult {
-    clean_url_depth(raw_url, 0)
+    clean_url_with_options(raw_url, true, true)
 }
 
-fn clean_url_depth(raw_url: &str, depth: usize) -> CleanResult {
+/// Clean `raw_url` with independent controls for tracking-parameter stripping
+/// and redirector unwrapping.
+///
+/// - When `unwrap_redirects` is false, redirector URLs are left untouched
+///   (including their own query parameters).
+/// - When `strip_params` is false, only redirect unwrapping runs; the target
+///   URL's query parameters are preserved.
+pub fn clean_url_with_options(
+    raw_url: &str,
+    strip_params: bool,
+    unwrap_redirects: bool,
+) -> CleanResult {
+    clean_url_depth(raw_url, 0, strip_params, unwrap_redirects)
+}
+
+fn clean_url_depth(
+    raw_url: &str,
+    depth: usize,
+    strip_params: bool,
+    unwrap_redirects: bool,
+) -> CleanResult {
     let unchanged = |bypassed: bool| CleanResult {
         cleaned_url: raw_url.to_string(),
         changed: false,
@@ -349,11 +369,19 @@ fn clean_url_depth(raw_url: &str, depth: usize) -> CleanResult {
     // Redirect unwrapping first
     if !query.is_empty() {
         if let Some(target) = try_unwrap_redirect(&host, path_part, query) {
-            let mut inner = clean_url_depth(&target, depth + 1);
+            if !unwrap_redirects {
+                // Leave the redirector URL (and its parameters) untouched.
+                return unchanged(false);
+            }
+            let mut inner = clean_url_depth(&target, depth + 1, strip_params, unwrap_redirects);
             inner.changed = true;
             inner.unwrapped_redirect = true;
             return inner;
         }
+    }
+
+    if !strip_params {
+        return unchanged(false);
     }
 
     let (clean_path, ref_path_removed) = strip_amazon_ref_path(&host, path_part);
@@ -509,6 +537,66 @@ mod tests {
 
         let s3 = "https://bucket.example.com/file.zip?X-Amz-Signature=deadbeef&utm_source=keep";
         assert!(!clean_url(s3).changed);
+    }
+
+    #[test]
+    fn clean_url_with_options_controls_strip_and_unwrap_independently() {
+        let plain = "https://example.com/article?utm_source=x&fbclid=y&keep=1";
+
+        let both = clean_url_with_options(plain, true, true);
+        assert!(both.changed);
+        assert_eq!(both.cleaned_url, "https://example.com/article?keep=1");
+        assert_eq!(both.removed_params, vec!["utm_source", "fbclid"]);
+
+        let strip_only = clean_url_with_options(plain, true, false);
+        assert!(strip_only.changed);
+        assert_eq!(strip_only.cleaned_url, "https://example.com/article?keep=1");
+        assert_eq!(strip_only.removed_params, vec!["utm_source", "fbclid"]);
+
+        let none = clean_url_with_options(plain, false, false);
+        assert!(!none.changed);
+        assert_eq!(none.cleaned_url, plain);
+        assert!(none.removed_params.is_empty());
+
+        let unwrap_only_non_redirector = clean_url_with_options(plain, false, true);
+        assert!(!unwrap_only_non_redirector.changed);
+        assert_eq!(unwrap_only_non_redirector.cleaned_url, plain);
+        assert!(unwrap_only_non_redirector.removed_params.is_empty());
+    }
+
+    #[test]
+    fn redirector_strip_and_unwrap_combinations() {
+        let redirector =
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fpost%3Futm_campaign%3D1%26id%3D9&h=ATP";
+
+        let both = clean_url_with_options(redirector, true, true);
+        assert!(both.changed);
+        assert!(both.unwrapped_redirect);
+        assert_eq!(both.cleaned_url, "https://example.com/post?id=9");
+        assert_eq!(both.removed_params, vec!["utm_campaign"]);
+
+        // Unwrapping disabled: leave the redirector URL and its params untouched,
+        // even when parameter stripping is enabled.
+        let no_unwrap = clean_url_with_options(redirector, true, false);
+        assert!(!no_unwrap.changed);
+        assert!(!no_unwrap.unwrapped_redirect);
+        assert_eq!(no_unwrap.cleaned_url, redirector);
+        assert!(no_unwrap.removed_params.is_empty());
+
+        // Stripping disabled: unwrap only, preserving target query params.
+        let no_strip = clean_url_with_options(redirector, false, true);
+        assert!(no_strip.changed);
+        assert!(no_strip.unwrapped_redirect);
+        assert_eq!(
+            no_strip.cleaned_url,
+            "https://example.com/post?utm_campaign=1&id=9"
+        );
+        assert!(no_strip.removed_params.is_empty());
+
+        let neither = clean_url_with_options(redirector, false, false);
+        assert!(!neither.changed);
+        assert!(!neither.unwrapped_redirect);
+        assert_eq!(neither.cleaned_url, redirector);
     }
 
     #[test]

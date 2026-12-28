@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::etld::{are_same_first_party_set, etld_plus_one};
 
 pub const DEFAULT_TRACKING_THRESHOLD: usize = 3;
+pub const MIN_TRACKING_THRESHOLD: usize = 2;
+pub const MAX_TRACKING_THRESHOLD: usize = 5;
 pub const MIN_ENTROPY_BITS: f64 = 12.0;
 pub const MIN_VALUE_LEN: usize = 8;
 pub const MAX_TRACKER_DOMAINS: usize = 500;
@@ -251,11 +253,13 @@ impl HeuristicLearner {
         third_party_host: &str,
         signal: TrackingSignals,
         strict_block_learned: bool,
+        tracking_threshold: usize,
         now_ms: u64,
     ) -> Option<TrackerState> {
         if !signal.any() {
             return None;
         }
+        let threshold = tracking_threshold.clamp(MIN_TRACKING_THRESHOLD, MAX_TRACKING_THRESHOLD);
         let fp = etld_plus_one(first_party_host);
         let tp = etld_plus_one(third_party_host);
         if fp.is_empty() || tp.is_empty() || are_same_first_party_set(&fp, &tp) {
@@ -284,35 +288,37 @@ impl HeuristicLearner {
             rec.first_parties.push(fp);
         }
 
-        let promoted = if rec.learned_state == TrackerState::Allow
-            && rec.first_parties.len() >= DEFAULT_TRACKING_THRESHOLD
-        {
-            let target = if strict_block_learned {
-                TrackerState::Block
+        let promoted =
+            if rec.learned_state == TrackerState::Allow && rec.first_parties.len() >= threshold {
+                let target = if strict_block_learned {
+                    TrackerState::Block
+                } else {
+                    TrackerState::Cookieblock
+                };
+                rec.learned_state = target;
+                self.newly_learned_count += 1;
+                Some(target)
             } else {
-                TrackerState::Cookieblock
+                None
             };
-            rec.learned_state = target;
-            self.newly_learned_count += 1;
-            Some(target)
-        } else {
-            None
-        };
 
         self.evict_if_full();
         promoted
     }
 
     /// Track an `ETag` or `If-None-Match` header seen from a 3rd-party host.
-    /// Returns `Some(promoted_state)` if the identical ETag re-identified across `>= 3` 1st parties.
+    /// Returns `Some(promoted_state)` if the identical ETag re-identified across
+    /// at least `tracking_threshold` distinct 1st parties (clamped to 2..=5).
     pub fn record_etag(
         &mut self,
         first_party_host: &str,
         third_party_host: &str,
         etag_header: &str,
         strict_block_learned: bool,
+        tracking_threshold: usize,
         now_ms: u64,
     ) -> Option<TrackerState> {
+        let threshold = tracking_threshold.clamp(MIN_TRACKING_THRESHOLD, MAX_TRACKING_THRESHOLD);
         let fp = etld_plus_one(first_party_host);
         let tp = etld_plus_one(third_party_host);
         if fp.is_empty() || tp.is_empty() || are_same_first_party_set(&fp, &tp) {
@@ -326,7 +332,7 @@ impl HeuristicLearner {
         let key = format!("{tp}|{norm}");
         let fps = self.etag_index.entry(key).or_default();
         fps.insert(fp.clone());
-        if fps.len() >= DEFAULT_TRACKING_THRESHOLD {
+        if fps.len() >= threshold {
             let sig = TrackingSignals {
                 etag_reid: true,
                 ..TrackingSignals::default()
@@ -340,6 +346,7 @@ impl HeuristicLearner {
                     &tp,
                     sig.clone(),
                     strict_block_learned,
+                    threshold,
                     now_ms,
                 ) {
                     promoted = Some(p);
@@ -441,22 +448,36 @@ mod tests {
 
         // First-Party Set sibling never accrues tracking strikes
         assert_eq!(
-            learner.record_tracking_signal("youtube.com", "ytimg.com", sig.clone(), false, 1),
+            learner.record_tracking_signal("youtube.com", "ytimg.com", sig.clone(), false, 3, 1),
             None
         );
         assert_eq!(learner.effective_state("ytimg.com"), TrackerState::Allow);
 
         // 3rd-party tracker seen on 1, 2, then 3 distinct sites
         assert_eq!(
-            learner.record_tracking_signal("news-a.com", "evil-track.net", sig.clone(), false, 10),
+            learner.record_tracking_signal(
+                "news-a.com",
+                "evil-track.net",
+                sig.clone(),
+                false,
+                3,
+                10
+            ),
             None
         );
         assert_eq!(
-            learner.record_tracking_signal("news-b.com", "evil-track.net", sig.clone(), false, 20),
+            learner.record_tracking_signal(
+                "news-b.com",
+                "evil-track.net",
+                sig.clone(),
+                false,
+                3,
+                20
+            ),
             None
         );
         assert_eq!(
-            learner.record_tracking_signal("news-c.com", "evil-track.net", sig, false, 30),
+            learner.record_tracking_signal("news-c.com", "evil-track.net", sig, false, 3, 30),
             Some(TrackerState::Cookieblock)
         );
         assert_eq!(
@@ -497,7 +518,7 @@ mod tests {
             ..TrackingSignals::default()
         };
         for fp in ["a.example", "b.example", "c.example"] {
-            learner.record_tracking_signal(fp, "old-tracker.net", sig.clone(), false, 1_000);
+            learner.record_tracking_signal(fp, "old-tracker.net", sig.clone(), false, 3, 1_000);
         }
         learner.set_user_override("old-tracker.net", Some(TrackerState::Block), 1_000);
         assert_eq!(learner.learned_count(), 1);
@@ -537,16 +558,66 @@ mod tests {
         let mut learner = HeuristicLearner::new();
         let etag = r#""e7a9f1c3b5d24860""#;
         assert_eq!(
-            learner.record_etag("site1.org", "pixel.adtech.io", etag, true, 1),
+            learner.record_etag("site1.org", "pixel.adtech.io", etag, true, 3, 1),
             None
         );
         assert_eq!(
-            learner.record_etag("site2.org", "pixel.adtech.io", etag, true, 2),
+            learner.record_etag("site2.org", "pixel.adtech.io", etag, true, 3, 2),
             None
         );
         assert_eq!(
-            learner.record_etag("site3.org", "pixel.adtech.io", etag, true, 3),
+            learner.record_etag("site3.org", "pixel.adtech.io", etag, true, 3, 3),
             Some(TrackerState::Block)
         );
+    }
+
+    #[test]
+    fn respects_and_clamps_tracking_threshold() {
+        let sig = TrackingSignals {
+            cookie_entropy: true,
+            ..TrackingSignals::default()
+        };
+        let sites = [
+            "a.example",
+            "b.example",
+            "c.example",
+            "d.example",
+            "e.example",
+            "f.example",
+        ];
+
+        for (raw_threshold, expected_at) in [(1usize, 2usize), (2, 2), (3, 3), (5, 5), (9, 5)] {
+            let mut learner = HeuristicLearner::new();
+            let mut promotes = Vec::new();
+            for (i, site) in sites.iter().enumerate() {
+                if let Some(state) = learner.record_tracking_signal(
+                    site,
+                    "tracker-threshold.net",
+                    sig.clone(),
+                    false,
+                    raw_threshold,
+                    (i + 1) as u64,
+                ) {
+                    promotes.push((i + 1, state));
+                }
+            }
+            assert_eq!(
+                promotes,
+                vec![(expected_at, TrackerState::Cookieblock)],
+                "threshold {raw_threshold}"
+            );
+        }
+
+        // ETag path uses the same clamped threshold.
+        let mut learner = HeuristicLearner::new();
+        let etag = r#""e7a9f1c3b5d24860""#;
+        for (i, site) in sites.iter().take(5).enumerate() {
+            let res = learner.record_etag(site, "pixel.etagtest.io", etag, false, 5, i as u64);
+            if i < 4 {
+                assert_eq!(res, None);
+            } else {
+                assert_eq!(res, Some(TrackerState::Cookieblock));
+            }
+        }
     }
 }

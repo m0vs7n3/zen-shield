@@ -6,23 +6,36 @@ use crate::etld::{etld_plus_one, extract_host, extract_origin, is_third_party};
 use crate::headers::{trim_referer_if_cross_origin, HeaderMutation};
 use crate::heuristic::{
     header_has_high_entropy_cookie, set_cookie_has_high_entropy_id, url_has_high_entropy_query_id,
-    HeuristicLearner, HeuristicSnapshot, TrackerState, TrackingSignals,
+    HeuristicLearner, HeuristicSnapshot, TrackerState, TrackingSignals, MAX_TRACKING_THRESHOLD,
+    MIN_TRACKING_THRESHOLD,
 };
 use crate::lan_guard::{
-    check_dns_result, check_literal_request, is_private_or_loopback_host, LanBlockReason,
+    check_cname_cloaking, check_dns_rebinding, check_literal_request, is_private_or_loopback_host,
+    LanBlockReason,
 };
-use crate::url_cleaner::clean_url;
+use crate::url_cleaner::clean_url_with_options;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShieldConfig {
     pub enabled: bool,
-    pub heuristic_enabled: bool,
-    pub lan_guard_enabled: bool,
     pub url_cleaner_enabled: bool,
-    pub referer_trim_enabled: bool,
-    pub gpc_enabled: bool,
+    pub url_strip_params: bool,
+    pub url_unwrap_redirects: bool,
+    pub heuristic_enabled: bool,
+    pub heuristic_learn_cookies: bool,
+    pub heuristic_learn_query_ids: bool,
+    pub heuristic_learn_etags: bool,
+    pub heuristic_learn_cname: bool,
+    pub tracking_threshold: usize,
     pub strict_block_learned: bool,
+    pub cookie_protection_enabled: bool,
+    pub lan_guard_enabled: bool,
+    pub lan_block_private_ips: bool,
+    pub lan_block_dns_rebinding: bool,
+    pub lan_block_cname_cloaking: bool,
+    pub gpc_enabled: bool,
+    pub referer_trim_enabled: bool,
     pub allowlist_hosts: Vec<String>,
     pub burn_on_close_hosts: Vec<String>,
 }
@@ -31,15 +44,39 @@ impl Default for ShieldConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            heuristic_enabled: true,
-            lan_guard_enabled: true,
             url_cleaner_enabled: true,
-            referer_trim_enabled: true,
-            gpc_enabled: true,
+            url_strip_params: true,
+            url_unwrap_redirects: true,
+            heuristic_enabled: true,
+            heuristic_learn_cookies: true,
+            heuristic_learn_query_ids: true,
+            heuristic_learn_etags: true,
+            heuristic_learn_cname: true,
+            tracking_threshold: 3,
             strict_block_learned: false,
+            cookie_protection_enabled: true,
+            lan_guard_enabled: true,
+            lan_block_private_ips: true,
+            lan_block_dns_rebinding: true,
+            lan_block_cname_cloaking: true,
+            gpc_enabled: true,
+            referer_trim_enabled: true,
             allowlist_hosts: Vec::new(),
             burn_on_close_hosts: Vec::new(),
         }
+    }
+}
+
+impl ShieldConfig {
+    fn normalize(&mut self) {
+        self.tracking_threshold = self
+            .tracking_threshold
+            .clamp(MIN_TRACKING_THRESHOLD, MAX_TRACKING_THRESHOLD);
+    }
+
+    fn tracking_threshold(&self) -> usize {
+        self.tracking_threshold
+            .clamp(MIN_TRACKING_THRESHOLD, MAX_TRACKING_THRESHOLD)
     }
 }
 
@@ -288,6 +325,8 @@ impl ShieldEngine {
     pub fn handle(&mut self, req: ShieldRequest) -> ShieldResponse {
         match req {
             ShieldRequest::Init { config, snapshot } => {
+                let mut config = config;
+                config.normalize();
                 self.config = config;
                 if let Some(value) = snapshot {
                     if let Some(snap) = parse_snapshot_value(&value) {
@@ -299,6 +338,8 @@ impl ShieldEngine {
                 r
             }
             ShieldRequest::UpdateConfig { config } => {
+                let mut config = config;
+                config.normalize();
                 self.config = config;
                 let mut r = ShieldResponse::ok();
                 r.stats = Some(self.stats_snapshot());
@@ -374,7 +415,16 @@ impl ShieldEngine {
                 r
             }
             ShieldRequest::CleanUrl { url } => {
-                let res = clean_url(&url);
+                let (strip_params, unwrap_redirects) =
+                    if self.config.enabled && self.config.url_cleaner_enabled {
+                        (
+                            self.config.url_strip_params,
+                            self.config.url_unwrap_redirects,
+                        )
+                    } else {
+                        (false, false)
+                    };
+                let res = clean_url_with_options(&url, strip_params, unwrap_redirects);
                 let mut r = ShieldResponse::ok();
                 r.cleaned_url = Some(res.cleaned_url);
                 r
@@ -444,7 +494,10 @@ impl ShieldEngine {
         // Direct address-bar main-frame navigations have an empty origin and are
         // allowed; main-frame navigations with a public http(s) initiator are guarded.
         let enforce_lan_for_main_frame = !is_main_frame || is_public_http_origin(origin_url);
-        if self.config.lan_guard_enabled && enforce_lan_for_main_frame {
+        if self.config.lan_guard_enabled
+            && self.config.lan_block_private_ips
+            && enforce_lan_for_main_frame
+        {
             if let Some(reason) = check_literal_request(origin_url, url) {
                 self.stats.blocked_lan += 1;
                 r.before_request = Some(BeforeRequestDecision {
@@ -481,7 +534,10 @@ impl ShieldEngine {
                     return r;
                 }
 
-                if self.config.heuristic_enabled && url_has_high_entropy_query_id(url) {
+                if self.config.heuristic_enabled
+                    && self.config.heuristic_learn_query_ids
+                    && url_has_high_entropy_query_id(url)
+                {
                     let sig = TrackingSignals {
                         query_id_entropy: true,
                         ..TrackingSignals::default()
@@ -491,6 +547,7 @@ impl ShieldEngine {
                         &th,
                         sig,
                         self.config.strict_block_learned,
+                        self.config.tracking_threshold(),
                         now_ms,
                     ) {
                         state = promoted_state;
@@ -503,7 +560,11 @@ impl ShieldEngine {
 
         // 3. Smart URL & redirect sanitizer (main-frame navigations)
         if self.config.url_cleaner_enabled && is_main_frame {
-            let cleaned = clean_url(url);
+            let cleaned = clean_url_with_options(
+                url,
+                self.config.url_strip_params,
+                self.config.url_unwrap_redirects,
+            );
             if cleaned.changed && cleaned.cleaned_url != url {
                 let removed_query_params = cleaned
                     .removed_params
@@ -566,14 +627,22 @@ impl ShieldEngine {
             return r;
         }
 
-        let reason = check_literal_request(origin_url, url)
-            .or_else(|| check_dns_result(origin_url, url, resolved_ips, cname));
+        let mut reason = None;
+        if self.config.lan_block_private_ips {
+            reason = check_literal_request(origin_url, url);
+        }
+        if reason.is_none() && self.config.lan_block_dns_rebinding {
+            reason = check_dns_rebinding(origin_url, url, resolved_ips);
+        }
+        if reason.is_none() && self.config.lan_block_cname_cloaking {
+            reason = check_cname_cloaking(origin_url, url, cname);
+        }
         if let Some(reason) = reason {
             match reason {
                 LanBlockReason::DnsRebinding => self.stats.blocked_dns_rebind += 1,
                 LanBlockReason::CloakedTrackerCname => {
                     self.stats.blocked_cname += 1;
-                    if self.config.heuristic_enabled {
+                    if self.config.heuristic_enabled && self.config.heuristic_learn_cname {
                         if let (Some(oh), Some(th)) = (extract_host(origin_url), extract_host(url))
                         {
                             if let Some(promoted_state) = self.learner.record_tracking_signal(
@@ -583,7 +652,8 @@ impl ShieldEngine {
                                     cname_cloaked: true,
                                     ..TrackingSignals::default()
                                 },
-                                true,
+                                self.config.strict_block_learned,
+                                self.config.tracking_threshold(),
                                 now_ms,
                             ) {
                                 r.promoted = promoted_state != TrackerState::Allow;
@@ -661,9 +731,14 @@ impl ShieldEngine {
                 tp_dom = Some(etld.clone());
                 let mut state = self.learner.effective_state(&etld);
 
-                if self.config.heuristic_enabled {
+                let learn_cookies =
+                    self.config.heuristic_enabled && self.config.heuristic_learn_cookies;
+                let learn_etags =
+                    self.config.heuristic_enabled && self.config.heuristic_learn_etags;
+                if learn_cookies || learn_etags {
                     for h in headers {
-                        if h.name.eq_ignore_ascii_case("cookie")
+                        if learn_cookies
+                            && h.name.eq_ignore_ascii_case("cookie")
                             && header_has_high_entropy_cookie(&h.value)
                         {
                             if let Some(p) = self.learner.record_tracking_signal(
@@ -674,17 +749,19 @@ impl ShieldEngine {
                                     ..TrackingSignals::default()
                                 },
                                 self.config.strict_block_learned,
+                                self.config.tracking_threshold(),
                                 now_ms,
                             ) {
                                 promoted = Some(p);
                                 state = p;
                             }
-                        } else if h.name.eq_ignore_ascii_case("if-none-match") {
+                        } else if learn_etags && h.name.eq_ignore_ascii_case("if-none-match") {
                             if let Some(p) = self.learner.record_etag(
                                 &oh,
                                 &th,
                                 &h.value,
                                 self.config.strict_block_learned,
+                                self.config.tracking_threshold(),
                                 now_ms,
                             ) {
                                 promoted = Some(p);
@@ -694,8 +771,9 @@ impl ShieldEngine {
                     }
                 }
 
-                // Cookieblock enforcement applies even with learning disabled.
-                if state == TrackerState::Cookieblock {
+                // Cookieblock enforcement applies even with learning disabled, but
+                // can be turned off separately via cookie_protection_enabled.
+                if state == TrackerState::Cookieblock && self.config.cookie_protection_enabled {
                     cookieblocked = true;
                     if had_cookie {
                         mutations.push(HeaderMutation {
@@ -774,9 +852,14 @@ impl ShieldEngine {
                 tp_dom = Some(etld.clone());
                 let mut state = self.learner.effective_state(&etld);
 
-                if self.config.heuristic_enabled {
+                let learn_cookies =
+                    self.config.heuristic_enabled && self.config.heuristic_learn_cookies;
+                let learn_etags =
+                    self.config.heuristic_enabled && self.config.heuristic_learn_etags;
+                if learn_cookies || learn_etags {
                     for h in headers {
-                        if h.name.eq_ignore_ascii_case("set-cookie")
+                        if learn_cookies
+                            && h.name.eq_ignore_ascii_case("set-cookie")
                             && set_cookie_has_high_entropy_id(&h.value)
                         {
                             if let Some(p) = self.learner.record_tracking_signal(
@@ -787,17 +870,19 @@ impl ShieldEngine {
                                     ..TrackingSignals::default()
                                 },
                                 self.config.strict_block_learned,
+                                self.config.tracking_threshold(),
                                 now_ms,
                             ) {
                                 promoted = Some(p);
                                 state = p;
                             }
-                        } else if h.name.eq_ignore_ascii_case("etag") {
+                        } else if learn_etags && h.name.eq_ignore_ascii_case("etag") {
                             if let Some(p) = self.learner.record_etag(
                                 &oh,
                                 &th,
                                 &h.value,
                                 self.config.strict_block_learned,
+                                self.config.tracking_threshold(),
                                 now_ms,
                             ) {
                                 promoted = Some(p);
@@ -807,8 +892,10 @@ impl ShieldEngine {
                     }
                 }
 
-                // Set-Cookie enforcement applies even with learning disabled.
+                // Set-Cookie enforcement applies even with learning disabled, but
+                // can be turned off separately via cookie_protection_enabled.
                 if state == TrackerState::Cookieblock
+                    && self.config.cookie_protection_enabled
                     && headers
                         .iter()
                         .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
@@ -929,6 +1016,18 @@ mod tests {
         }"#;
         let cfg: ShieldConfig = serde_json::from_str(old).expect("old config should parse");
         assert_eq!(cfg.allowlist_hosts, vec!["trusted.example".to_string()]);
+        // New granular keys are absent from old JSON and default to enabled/3.
+        assert!(cfg.url_strip_params);
+        assert!(cfg.url_unwrap_redirects);
+        assert!(cfg.heuristic_learn_cookies);
+        assert!(cfg.heuristic_learn_query_ids);
+        assert!(cfg.heuristic_learn_etags);
+        assert!(cfg.heuristic_learn_cname);
+        assert_eq!(cfg.tracking_threshold, 3);
+        assert!(cfg.cookie_protection_enabled);
+        assert!(cfg.lan_block_private_ips);
+        assert!(cfg.lan_block_dns_rebinding);
+        assert!(cfg.lan_block_cname_cloaking);
         let encoded = serde_json::to_string(&cfg).unwrap();
         assert!(!encoded.contains("ua_global"));
         assert!(!encoded.contains("ua_per_domain"));
@@ -938,6 +1037,72 @@ mod tests {
         let init = serde_json::json!({"cmd": "init", "config": serde_json::from_str::<serde_json::Value>(old).unwrap()});
         let resp = engine.handle_json(&init.to_string());
         assert!(resp.contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn config_defaults_explicit_values_and_threshold_clamp() {
+        let defaults: ShieldConfig = serde_json::from_str("{}").unwrap();
+        assert!(defaults.enabled);
+        assert!(defaults.url_cleaner_enabled);
+        assert!(defaults.url_strip_params);
+        assert!(defaults.url_unwrap_redirects);
+        assert!(defaults.heuristic_enabled);
+        assert!(defaults.heuristic_learn_cookies);
+        assert!(defaults.heuristic_learn_query_ids);
+        assert!(defaults.heuristic_learn_etags);
+        assert!(defaults.heuristic_learn_cname);
+        assert_eq!(defaults.tracking_threshold, 3);
+        assert!(!defaults.strict_block_learned);
+        assert!(defaults.cookie_protection_enabled);
+        assert!(defaults.lan_guard_enabled);
+        assert!(defaults.lan_block_private_ips);
+        assert!(defaults.lan_block_dns_rebinding);
+        assert!(defaults.lan_block_cname_cloaking);
+        assert!(defaults.gpc_enabled);
+        assert!(defaults.referer_trim_enabled);
+        assert!(defaults.allowlist_hosts.is_empty());
+        assert!(defaults.burn_on_close_hosts.is_empty());
+
+        let custom: ShieldConfig = serde_json::from_str(
+            r#"{
+                "enabled": false,
+                "url_strip_params": false,
+                "url_unwrap_redirects": false,
+                "heuristic_learn_cookies": false,
+                "heuristic_learn_query_ids": false,
+                "heuristic_learn_etags": false,
+                "heuristic_learn_cname": false,
+                "tracking_threshold": 5,
+                "cookie_protection_enabled": false,
+                "lan_block_private_ips": false,
+                "lan_block_dns_rebinding": false,
+                "lan_block_cname_cloaking": false
+            }"#,
+        )
+        .unwrap();
+        assert!(!custom.enabled);
+        assert!(!custom.url_strip_params);
+        assert!(!custom.url_unwrap_redirects);
+        assert!(!custom.heuristic_learn_cookies);
+        assert!(!custom.heuristic_learn_query_ids);
+        assert!(!custom.heuristic_learn_etags);
+        assert!(!custom.heuristic_learn_cname);
+        assert_eq!(custom.tracking_threshold, 5);
+        assert!(!custom.cookie_protection_enabled);
+        assert!(!custom.lan_block_private_ips);
+        assert!(!custom.lan_block_dns_rebinding);
+        assert!(!custom.lan_block_cname_cloaking);
+
+        for (input, expected) in [(0, 2), (1, 2), (2, 2), (3, 3), (4, 4), (5, 5), (9, 5)] {
+            let mut engine = ShieldEngine::new();
+            let payload = serde_json::json!({
+                "cmd": "init",
+                "config": {"tracking_threshold": input}
+            });
+            let out = engine.handle_json(&payload.to_string());
+            assert!(out.contains("\"ok\":true"));
+            assert_eq!(engine.config.tracking_threshold, expected);
+        }
     }
 
     #[test]
@@ -1354,5 +1519,608 @@ mod tests {
         let valid = engine.handle_json(r#"{"cmd":"import_state","snapshot":{"domains":{}}}"#);
         let v: serde_json::Value = serde_json::from_str(&valid).unwrap();
         assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn url_cleaner_config_toggles_in_clean_url_and_before_request() {
+        let plain = "https://example.com/a?utm_source=x&keep=1";
+        let redirector = "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fpost%3Futm_campaign%3D1%26id%3D9&h=ATP";
+
+        // strip_params=false, unwrap_redirects=true
+        let mut engine = ShieldEngine::new();
+        engine.config.url_strip_params = false;
+        let out =
+            engine.handle_json(&serde_json::json!({"cmd": "clean_url", "url": plain}).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["cleaned_url"], plain);
+
+        let out = engine
+            .handle_json(&serde_json::json!({"cmd": "clean_url", "url": redirector}).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["cleaned_url"],
+            "https://example.com/post?utm_campaign=1&id=9"
+        );
+
+        let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: redirector.to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            now_ms: 1,
+        });
+        assert_eq!(
+            resp.before_request.unwrap().redirect_url.as_deref(),
+            Some("https://example.com/post?utm_campaign=1&id=9")
+        );
+        assert_eq!(engine.stats.urls_cleaned, 1);
+        assert_eq!(engine.stats.redirects_unwrapped, 1);
+        assert_eq!(engine.stats.params_stripped, 0);
+
+        // strip_params=true, unwrap_redirects=false
+        let mut engine = ShieldEngine::new();
+        engine.config.url_unwrap_redirects = false;
+        let out =
+            engine.handle_json(&serde_json::json!({"cmd": "clean_url", "url": plain}).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["cleaned_url"], "https://example.com/a?keep=1");
+
+        let out = engine
+            .handle_json(&serde_json::json!({"cmd": "clean_url", "url": redirector}).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["cleaned_url"], redirector);
+
+        let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: redirector.to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            now_ms: 2,
+        });
+        assert!(resp.before_request.unwrap().redirect_url.is_none());
+        assert_eq!(engine.stats.urls_cleaned, 0);
+        assert_eq!(engine.stats.redirects_unwrapped, 0);
+        assert_eq!(engine.stats.params_stripped, 0);
+
+        let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: plain.to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            now_ms: 3,
+        });
+        assert_eq!(
+            resp.before_request.unwrap().redirect_url.as_deref(),
+            Some("https://example.com/a?keep=1")
+        );
+        assert_eq!(engine.stats.urls_cleaned, 1);
+        assert_eq!(engine.stats.params_stripped, 1);
+
+        // Both sub-toggles off, and master off.
+        for master in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.url_strip_params = false;
+            engine.config.url_unwrap_redirects = false;
+            engine.config.url_cleaner_enabled = master;
+            let out = engine
+                .handle_json(&serde_json::json!({"cmd": "clean_url", "url": plain}).to_string());
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["cleaned_url"], plain);
+            let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+                url: plain.to_string(),
+                origin_url: String::new(),
+                is_main_frame: true,
+                now_ms: 4,
+            });
+            assert!(resp.before_request.unwrap().redirect_url.is_none());
+        }
+
+        let mut disabled = ShieldEngine::new();
+        disabled.config.url_cleaner_enabled = false;
+        let out = disabled
+            .handle_json(&serde_json::json!({"cmd": "clean_url", "url": plain}).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["cleaned_url"], plain);
+    }
+
+    #[test]
+    fn learn_cookies_toggle_gates_cookie_and_set_cookie_learning() {
+        for enabled in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_cookies = enabled;
+            for (i, site) in ["site1.test", "site2.test", "site3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                    url: "https://px.cookies-tracker.net/a".to_string(),
+                    origin_url: format!("https://{site}/"),
+                    headers: vec![HeaderKV {
+                        name: "Cookie".to_string(),
+                        value: "id=a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c".to_string(),
+                    }],
+                    now_ms: 10 + i as u64,
+                });
+                assert_eq!(resp.promoted, enabled && i == 2, "cookie gate {enabled}");
+            }
+            assert_eq!(
+                engine
+                    .learner
+                    .domain_record("cookies-tracker.net")
+                    .is_some(),
+                enabled
+            );
+
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_cookies = enabled;
+            for (i, site) in ["site1.test", "site2.test", "site3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnHeadersReceived {
+                    url: "https://px.setcookie-tracker.net/a".to_string(),
+                    origin_url: format!("https://{site}/"),
+                    headers: vec![HeaderKV {
+                        name: "Set-Cookie".to_string(),
+                        value: "uid=a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c; Path=/".to_string(),
+                    }],
+                    now_ms: 20 + i as u64,
+                });
+                assert_eq!(
+                    resp.promoted,
+                    enabled && i == 2,
+                    "set-cookie gate {enabled}"
+                );
+            }
+            assert_eq!(
+                engine
+                    .learner
+                    .domain_record("setcookie-tracker.net")
+                    .is_some(),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn learn_query_ids_toggle_gates_query_learning() {
+        for enabled in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_query_ids = enabled;
+            for (i, site) in ["site1.test", "site2.test", "site3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+                    url: "https://px.query-tracker.net/a?id=a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c"
+                        .to_string(),
+                    origin_url: format!("https://{site}/"),
+                    is_main_frame: false,
+                    now_ms: 10 + i as u64,
+                });
+                assert_eq!(resp.promoted, enabled && i == 2, "query gate {enabled}");
+            }
+            assert_eq!(
+                engine.learner.domain_record("query-tracker.net").is_some(),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn learn_etags_toggle_gates_if_none_match_and_etag_learning() {
+        let etag = r#""e7a9f1c3b5d24860""#;
+        for enabled in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_etags = enabled;
+            for (i, site) in ["site1.test", "site2.test", "site3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                    url: "https://px.inm-tracker.net/a".to_string(),
+                    origin_url: format!("https://{site}/"),
+                    headers: vec![HeaderKV {
+                        name: "If-None-Match".to_string(),
+                        value: etag.to_string(),
+                    }],
+                    now_ms: 10 + i as u64,
+                });
+                assert_eq!(resp.promoted, enabled && i == 2, "inm gate {enabled}");
+            }
+            assert_eq!(
+                engine.learner.domain_record("inm-tracker.net").is_some(),
+                enabled
+            );
+
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_etags = enabled;
+            for (i, site) in ["site1.test", "site2.test", "site3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnHeadersReceived {
+                    url: "https://px.etag-tracker.net/a".to_string(),
+                    origin_url: format!("https://{site}/"),
+                    headers: vec![HeaderKV {
+                        name: "ETag".to_string(),
+                        value: etag.to_string(),
+                    }],
+                    now_ms: 20 + i as u64,
+                });
+                assert_eq!(resp.promoted, enabled && i == 2, "etag gate {enabled}");
+            }
+            assert_eq!(
+                engine.learner.domain_record("etag-tracker.net").is_some(),
+                enabled
+            );
+        }
+
+        // Cookie gate stays independent from the ETag gate.
+        let mut engine = ShieldEngine::new();
+        engine.config.heuristic_learn_etags = false;
+        engine.config.heuristic_learn_cookies = true;
+        for (i, site) in ["site1.test", "site2.test", "site3.test"]
+            .iter()
+            .enumerate()
+        {
+            let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                url: "https://px.independent-cookie.net/a".to_string(),
+                origin_url: format!("https://{site}/"),
+                headers: vec![HeaderKV {
+                    name: "Cookie".to_string(),
+                    value: "id=a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c".to_string(),
+                }],
+                now_ms: 30 + i as u64,
+            });
+            assert_eq!(resp.promoted, i == 2);
+        }
+    }
+
+    #[test]
+    fn learn_cname_toggle_and_cname_block_toggle() {
+        for learn in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.heuristic_learn_cname = learn;
+            for (i, origin) in ["origin1.test", "origin2.test", "origin3.test"]
+                .iter()
+                .enumerate()
+            {
+                let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                    url: "https://cdn.cname-tracker.net/script.js".to_string(),
+                    origin_url: format!("https://{origin}/"),
+                    resolved_ips: vec!["93.184.216.34".to_string()],
+                    cname: Some("sub.online-metrix.net.".to_string()),
+                    now_ms: 10 + i as u64,
+                });
+                let decision = resp.before_request.unwrap();
+                assert!(decision.cancel, "cname blocking stays active");
+                assert_eq!(decision.reason.as_deref(), Some("CloakedTrackerCname"));
+                assert_eq!(resp.promoted, learn && i == 2, "cname learn gate {learn}");
+            }
+            assert_eq!(engine.stats.blocked_cname, 3);
+            let rec = engine.learner.domain_record("cname-tracker.net");
+            assert_eq!(rec.is_some(), learn);
+            if let Some(rec) = rec {
+                assert_eq!(rec.learned_state, TrackerState::Cookieblock);
+            }
+        }
+
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_block_cname_cloaking = false;
+        for (i, origin) in ["origin1.test", "origin2.test", "origin3.test"]
+            .iter()
+            .enumerate()
+        {
+            let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                url: "https://cdn.cname-off.net/script.js".to_string(),
+                origin_url: format!("https://{origin}/"),
+                resolved_ips: vec!["93.184.216.34".to_string()],
+                cname: Some("sub.online-metrix.net.".to_string()),
+                now_ms: 20 + i as u64,
+            });
+            assert!(!resp.before_request.unwrap().cancel);
+            assert!(!resp.promoted);
+        }
+        assert_eq!(engine.stats.blocked_cname, 0);
+        assert!(engine.learner.domain_record("cname-off.net").is_none());
+    }
+
+    #[test]
+    fn tracking_threshold_values_2_3_5_control_promotion_point() {
+        for (threshold, promote_at) in [(2usize, 1usize), (3, 2), (5, 4)] {
+            let mut engine = ShieldEngine::new();
+            engine.config.tracking_threshold = threshold;
+            let mut promoted_at = None;
+            for i in 0..5usize {
+                let site = format!("threshold-site{i}.test");
+                let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                    url: "https://px.threshold-tracker.net/a".to_string(),
+                    origin_url: format!("https://{site}/"),
+                    headers: vec![HeaderKV {
+                        name: "Cookie".to_string(),
+                        value: "id=a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c".to_string(),
+                    }],
+                    now_ms: 10 + i as u64,
+                });
+                if resp.promoted && promoted_at.is_none() {
+                    promoted_at = Some(i);
+                }
+            }
+            assert_eq!(promoted_at, Some(promote_at), "threshold {threshold}");
+        }
+    }
+
+    #[test]
+    fn cookie_protection_toggle_controls_strips_and_keeps_referer_trim() {
+        for enabled in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.cookie_protection_enabled = enabled;
+            engine
+                .learner
+                .set_user_override("tracker.net", Some(TrackerState::Cookieblock), 1);
+
+            let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                url: "https://px.tracker.net/p.gif".to_string(),
+                origin_url: "https://blog.example/post/secret".to_string(),
+                headers: vec![
+                    HeaderKV {
+                        name: "Cookie".to_string(),
+                        value: "id=abcdef0123456789".to_string(),
+                    },
+                    HeaderKV {
+                        name: "Referer".to_string(),
+                        value: "https://blog.example/post/secret".to_string(),
+                    },
+                ],
+                now_ms: 2,
+            });
+            let hd = resp.header_decision.unwrap();
+            assert_eq!(hd.tracker_state, Some(TrackerState::Cookieblock));
+            if enabled {
+                assert!(hd.stripped_cookies);
+                assert!(hd
+                    .mutations
+                    .iter()
+                    .any(|m| m.name == "Cookie" && m.value.is_none()));
+                assert!(hd
+                    .mutations
+                    .iter()
+                    .any(|m| m.name == "Referer" && m.value.is_none()));
+                assert_eq!(engine.stats.cookieblocked, 1);
+                assert_eq!(engine.stats.referers_trimmed, 0);
+            } else {
+                assert!(!hd.stripped_cookies);
+                assert!(!hd.mutations.iter().any(|m| m.name == "Cookie"));
+                // Normal cross-origin referer trimming still applies.
+                assert!(hd
+                    .mutations
+                    .iter()
+                    .any(|m| m.name == "Referer"
+                        && m.value.as_deref() == Some("https://blog.example/")));
+                assert_eq!(engine.stats.cookieblocked, 0);
+                assert_eq!(engine.stats.referers_trimmed, 1);
+            }
+
+            let resp = engine.handle(ShieldRequest::OnHeadersReceived {
+                url: "https://px.tracker.net/p.gif".to_string(),
+                origin_url: "https://blog.example/post/secret".to_string(),
+                headers: vec![HeaderKV {
+                    name: "Set-Cookie".to_string(),
+                    value: "uid=abcdef0123456789; Path=/".to_string(),
+                }],
+                now_ms: 3,
+            });
+            let hd = resp.header_decision.unwrap();
+            assert_eq!(hd.tracker_state, Some(TrackerState::Cookieblock));
+            assert_eq!(hd.stripped_cookies, enabled);
+            assert_eq!(
+                hd.mutations
+                    .iter()
+                    .any(|m| m.name == "Set-Cookie" && m.value.is_none()),
+                enabled
+            );
+        }
+
+        // Block-state cancellation is unaffected by cookie protection being off.
+        let mut engine = ShieldEngine::new();
+        engine.config.cookie_protection_enabled = false;
+        engine
+            .learner
+            .set_user_override("block.net", Some(TrackerState::Block), 1);
+        let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: "https://px.block.net/a.js".to_string(),
+            origin_url: "https://site.test/".to_string(),
+            is_main_frame: false,
+            now_ms: 4,
+        });
+        assert!(resp.before_request.unwrap().cancel);
+    }
+
+    #[test]
+    fn lan_private_ip_gate_controls_literal_checks() {
+        for gate in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.lan_block_private_ips = gate;
+            let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+                url: "http://127.0.0.1:8080/admin".to_string(),
+                origin_url: "https://public.example/".to_string(),
+                is_main_frame: false,
+                now_ms: 1,
+            });
+            let decision = resp.before_request.unwrap();
+            assert_eq!(decision.cancel, gate);
+            if gate {
+                assert_eq!(decision.reason.as_deref(), Some("PrivateLiteral"));
+            }
+            assert_eq!(engine.stats.blocked_lan, if gate { 1 } else { 0 });
+
+            let mut engine = ShieldEngine::new();
+            engine.config.lan_block_private_ips = gate;
+            let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                url: "http://127.0.0.1:8080/admin".to_string(),
+                origin_url: "https://public.example/".to_string(),
+                resolved_ips: vec![],
+                cname: None,
+                now_ms: 2,
+            });
+            let decision = resp.before_request.unwrap();
+            assert_eq!(decision.cancel, gate);
+            if gate {
+                assert_eq!(decision.reason.as_deref(), Some("PrivateLiteral"));
+            }
+            assert_eq!(engine.stats.blocked_lan, if gate { 1 } else { 0 });
+        }
+
+        // Master LAN guard off disables literal checks regardless of sub-gate.
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_guard_enabled = false;
+        let obr = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: "http://127.0.0.1:8080/admin".to_string(),
+            origin_url: "https://public.example/".to_string(),
+            is_main_frame: false,
+            now_ms: 3,
+        });
+        assert!(!obr.before_request.unwrap().cancel);
+        let dns = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "http://127.0.0.1:8080/admin".to_string(),
+            origin_url: "https://public.example/".to_string(),
+            resolved_ips: vec![],
+            cname: None,
+            now_ms: 4,
+        });
+        assert!(!dns.before_request.unwrap().cancel);
+        assert_eq!(engine.stats.blocked_lan, 0);
+    }
+
+    #[test]
+    fn lan_dns_rebinding_and_cname_gates_are_independent() {
+        for gate in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.lan_block_dns_rebinding = gate;
+            let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                url: "https://rebind.example/steal".to_string(),
+                origin_url: "https://public.example/".to_string(),
+                resolved_ips: vec!["127.0.0.1".to_string()],
+                cname: None,
+                now_ms: 1,
+            });
+            let decision = resp.before_request.unwrap();
+            assert_eq!(decision.cancel, gate);
+            if gate {
+                assert_eq!(decision.reason.as_deref(), Some("DnsRebinding"));
+            }
+            assert_eq!(engine.stats.blocked_dns_rebind, if gate { 1 } else { 0 });
+        }
+
+        for gate in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.lan_block_cname_cloaking = gate;
+            let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                url: "https://fp.bank.example.com/script.js".to_string(),
+                origin_url: "https://bank.example.com/".to_string(),
+                resolved_ips: vec!["93.184.216.34".to_string()],
+                cname: Some("sub.online-metrix.net.".to_string()),
+                now_ms: 2,
+            });
+            let decision = resp.before_request.unwrap();
+            assert_eq!(decision.cancel, gate);
+            if gate {
+                assert_eq!(decision.reason.as_deref(), Some("CloakedTrackerCname"));
+            }
+            assert_eq!(engine.stats.blocked_cname, if gate { 1 } else { 0 });
+        }
+
+        // Both conditions present: each gate resolves independently.
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_block_dns_rebinding = false;
+        engine.config.lan_block_cname_cloaking = true;
+        let resp = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "https://fp.bank.example.com/script.js".to_string(),
+            origin_url: "https://bank.example.com/".to_string(),
+            resolved_ips: vec!["127.0.0.1".to_string()],
+            cname: Some("sub.online-metrix.net.".to_string()),
+            now_ms: 3,
+        });
+        assert_eq!(
+            resp.before_request.unwrap().reason.as_deref(),
+            Some("CloakedTrackerCname")
+        );
+        assert_eq!(engine.stats.blocked_cname, 1);
+        assert_eq!(engine.stats.blocked_dns_rebind, 0);
+
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_block_dns_rebinding = true;
+        engine.config.lan_block_cname_cloaking = false;
+        let resp = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "https://fp.bank.example.com/script.js".to_string(),
+            origin_url: "https://bank.example.com/".to_string(),
+            resolved_ips: vec!["127.0.0.1".to_string()],
+            cname: Some("sub.online-metrix.net.".to_string()),
+            now_ms: 4,
+        });
+        assert_eq!(
+            resp.before_request.unwrap().reason.as_deref(),
+            Some("DnsRebinding")
+        );
+        assert_eq!(engine.stats.blocked_dns_rebind, 1);
+        assert_eq!(engine.stats.blocked_cname, 0);
+
+        // Private literal skipped when its gate is off, even with DNS/CNAME on.
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_block_private_ips = false;
+        let resp = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "http://127.0.0.1:8080/".to_string(),
+            origin_url: "https://public.example/".to_string(),
+            resolved_ips: vec![],
+            cname: None,
+            now_ms: 5,
+        });
+        assert!(!resp.before_request.unwrap().cancel);
+        assert_eq!(engine.stats.blocked_lan, 0);
+    }
+
+    #[test]
+    fn gpc_and_referer_trim_toggles() {
+        for gpc in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.gpc_enabled = gpc;
+            let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                url: "https://site.example/page".to_string(),
+                origin_url: "https://site.example/".to_string(),
+                headers: vec![],
+                now_ms: 1,
+            });
+            let hd = resp.header_decision.unwrap();
+            assert_eq!(
+                hd.mutations
+                    .iter()
+                    .any(|m| m.name == "Sec-GPC" && m.value.as_deref() == Some("1")),
+                gpc
+            );
+        }
+
+        for trim in [true, false] {
+            let mut engine = ShieldEngine::new();
+            engine.config.referer_trim_enabled = trim;
+            let resp = engine.handle(ShieldRequest::OnBeforeSendHeaders {
+                url: "https://other.example/page".to_string(),
+                origin_url: "https://site.example/".to_string(),
+                headers: vec![HeaderKV {
+                    name: "Referer".to_string(),
+                    value: "https://site.example/secret?x=1".to_string(),
+                }],
+                now_ms: 2,
+            });
+            let hd = resp.header_decision.unwrap();
+            if trim {
+                assert!(hd
+                    .mutations
+                    .iter()
+                    .any(|m| m.name == "Referer"
+                        && m.value.as_deref() == Some("https://site.example/")));
+                assert_eq!(engine.stats.referers_trimmed, 1);
+            } else {
+                assert!(!hd.mutations.iter().any(|m| m.name == "Referer"));
+                assert_eq!(engine.stats.referers_trimmed, 0);
+            }
+        }
     }
 }
