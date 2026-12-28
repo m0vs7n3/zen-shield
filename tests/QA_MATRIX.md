@@ -1,155 +1,119 @@
-# zen-shield / zen-slim Gate 1 QA Matrix
+# zen-shield / zen-slim Goal 2 QA Matrix
 
-This matrix maps the Gate 0 findings / seed bugs (A1 architecture/ABI, A2 listener
-assumption, A4 UI spec, A5 slim/power/packaging, A7 real-world safety scenarios,
-plus the seed P0/P1 bugs named in the Gate 1 locked contract) to automated tests
-or explicit commands.
+Maps every Goal 1 regression / Goal 2 contract requirement to automated tests or
+explicit commands. Power companion, native host and memory telemetry were removed
+in Goal 2; slim is a pure WebExtension plus `zen-slim embed`.
 
 ## Commands
 
 | Check | Command |
 | --- | --- |
-| JS suite (all 132 tests) | `node --test tests/js/*.test.mjs` (or `npm test`) |
-| JS lint (tests included) | `npm run lint` (T1 files: `./node_modules/.bin/eslint tests/js`) |
-| Rust suite | `cargo test --workspace` |
-| Python syntax | included in `tests/js/repo-hygiene.test.mjs`; also `python3 -m py_compile scripts/*.py` |
-| Wasm roundtrip latency | `node scripts/bench-latency.mjs` (after building wasm) |
-| Sizes sanity | `bash scripts/check-sizes.sh` (after packaging) |
-| Real-browser smoke | `python3 scripts/smoke-zen.py` (after packaging; launches Zen headless) |
-| Packaging | `bash scripts/package-shield.sh && bash scripts/package-ext.sh && bash scripts/package-slim-power.sh` |
+| JS suite (130 tests) | `node --test tests/js/*.test.mjs` or `npm test` |
+| JS/extension lint | `npm run lint` |
+| Rust suite | `PATH=/usr/bin:$PATH cargo test --workspace` |
+| Python/shell syntax | included in `repo-hygiene.test.mjs`; also `python3 -m py_compile scripts/*.py && bash -n scripts/*.sh` |
+| Latency JSON | `node scripts/bench-latency.mjs --n 500 --json` |
+| Benchmark JSON | `python3 scripts/benchmark-zen.py --json-out /tmp/opencode/bench.json` |
+| Sizes | `bash scripts/check-sizes.sh` |
+| Packaging | `bash scripts/package-shield.sh && bash scripts/package-ext.sh` |
+| Real browser smoke | `python3 scripts/smoke-zen.py` |
+| Slim embed/revert | `cargo test -p zen-slim profile presets`; `bash scripts/embed-zen-slim.sh --profile <temp-profile>` |
+| Embed Gradle-style temp check | `TMP=$(mktemp -d); mkdir -p "$TMP/profile"; HOME="$TMP/home" bash scripts/embed-zen-slim.sh --profile "$TMP/profile"` then `target/release/zen-slim revert --profile "$TMP/profile"` |
 
-Automated JS test inventory (all passing at time of writing):
+Automated JS inventory (all passing currently):
 
 - `tests/js/harness.mjs` — dependency-free vm loader, fake `browser`, DOM parser,
-  fake clock, fake WASM/ABI protocol, native-host port fake.
-- `tests/js/shield-background.test.mjs` — 40 tests
-- `tests/js/shield-popup.test.mjs` — 18 tests
+  fake clock, fake WASM/ABI protocol, native port/tab mocks.
+- `tests/js/shield-background.test.mjs` — 49 tests
+- `tests/js/shield-popup.test.mjs` — 26 tests
 - `tests/js/shield-wasm-bridge.test.mjs` — 8 tests
 - `tests/js/slim-baseline.test.mjs` — 35 tests
-- `tests/js/slim-power.test.mjs` — 19 tests
-- `tests/js/repo-hygiene.test.mjs` — 11 tests
-- `tests/js/core-fixtures.test.mjs` — 1 fixture regression test
+- `tests/js/repo-hygiene.test.mjs` — 10 tests
+- `tests/js/core-fixtures.test.mjs` — 2 tests
 
-Rust tests referenced below run under `cargo test --workspace` (27 core, 3 wasm,
-25 slim tests pass).
+Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspace`
+(46 core, 3 wasm, 15 slim). Fixtures: `tests/fixtures/url_cleaner_cases.json`,
+`tests/fixtures/core_toggle_cases.json`.
 
-## A1 — Architecture, protocol, WASM bridge, shield core/background
+## A. zen-shield background + core (schema 3)
 
-| Gate 0 finding / requirement | Automated coverage | Notes / manual check |
+| Requirement | Automated coverage | Notes / manual check |
 | --- | --- | --- |
-| A1 ABI: `alloc(len)` exact-size boxed allocation; `dealloc(ptr,len)` exact; `shield_call` packed u64 | `cargo test -p zen-shield-wasm alloc_and_dealloc_exact_size_buffer`; `zero_length_alloc_and_dealloc_are_noops` | — |
-| Bridge bounds-checks ptr+len before views; deallocates input+output in `finally`; JSON.parse try/catch; returns `{ok:false,error}` instead of throwing | `tests/js/shield-wasm-bridge.test.mjs`: roundtrip/dealloc, malformed JSON, core error normalization, out-of-bounds, zero-length, OOM, memory growth, init retry | — |
-| Init handshake: ready only on `res.ok === true` | `shield-background.test.mjs` "ready only after init returns ok:true", "init without ok:true does not mark ready" | — |
-| Init timeout 2000ms + fail-open pipeline + retry re-inits | `shield-background.test.mjs` "init timeout (2000ms) fails open and retry re-inits after hang", "init failure is fail-open, reports error, and retry recovers" | — |
-| `promoted:true` on learning commands persists snapshot | `shield-background.test.mjs` "promoted:true on a learning command persists exported snapshot"; negative `non-promoted...` | Rust: `engine::tests::promoted_true_on_learning_across_all_three_commands` |
-| Old config keys `ua_*` / `canvas_noise_*` ignored/deserialized, then stripped from JS config | `shield-background.test.mjs` config migration test; Rust `engine::tests::old_config_json_with_removed_ua_and_canvas_keys_deserializes` | — |
-| Message envelopes `{ok:true,data}` / `{ok:false,error:{code,message}}` for getState/updateConfig/site/setDomainOverride/retry | `shield-background.test.mjs` all envelope/action tests; popup `call()` handles malformed/transport errors (`shield-popup.test.mjs`) | — |
-| getState shape + `blocked` aggregation + domains mapping + Internal page | `shield-background.test.mjs` "getState envelope has contract shape...", "getState reports Internal page...", "unknown messages..." | Rust `full_pipeline...` |
-| updateConfig whitelist/hostname validation (booleans + host lists only) | `shield-background.test.mjs` "updateConfig validates whitelist and hostnames", "invalid updateConfig values..." | — |
-| Pause/resume suffix matching; resume removes host + matching ancestor rules | `shield-background.test.mjs` "pause adds exact host; resume removes host and matching ancestor rules; suffix matching works" | — |
-| Main-frame guard receives public initiator (`originUrl || documentUrl`), direct navigation allowed | `shield-background.test.mjs` "main-frame request forwards public initiator...", "main-frame documentUrl fallback and subresource tabUrl fallback..."; Rust `engine::tests::initiator_url_alias_and_main_frame_guard`, `main_frame_dns_guard_requires_public_initiator` | — |
-| `initiator_url` alias works in core | Rust `engine::tests::initiator_url_alias_and_main_frame_guard`; JS checks either field name | — |
-| ws/wss requests evaluated (no header listeners needed) | `shield-background.test.mjs` "ws:// and wss:// requests are evaluated..." | — |
-| DNS: cache hit skips resolve and still runs core; miss single-flight per host; 25ms timer cleared; >25ms allow; blocked cancels; negative cache 60s; errors fail open | `shield-background.test.mjs` DNS guard suite (6 tests) | Rust `lan_guard::tests::*`, `engine::tests::main_frame_dns_guard_requires_public_initiator` |
-| A2: Promise-returning blocking webRequest listeners are the verified mechanism (rejection/timeout must allow) | `shield-background.test.mjs` DNS tests exercise Promise-returning listeners and failure/timeout paths; `harness.fireWebRequest` awaits Promise results | A2 disagreement resolved by A3/A6; implementation + tests assume Promise listeners |
-| Stats count only real mutations; no cookieblock count without stripped cookie | Rust `engine::tests::stats_count_only_real_mutations`, `cookieblock_strips_cookies_and_referer_and_keeps_gpc`; JS header pipeline mutations | — |
-| Heuristic toggle semantics (learning off, enforcement on); low-diversity entropy rejected; privacy caps/expiry/snapshot trim | Rust `engine::tests::heuristic_disabled_blocks_learning_but_keeps_enforcement`, `heuristic::tests::rejects_low_diversity_numeric_and_repetitive_values`, `expires_old_records_and_caps_snapshot_domains`, `detects_cross_site_etag_reidentification`, `promotes_after_three_distinct_first_parties_and_respects_fps`; `engine::tests::export_state_trims...` | — |
-| URL cleaner exact/subdomain matching, Netflix/Dropbox `s`/`t` preserved, notamazon untouched, OAuth/SSO/signed URL guard, redirect unwrap | Rust `url_cleaner::tests::site_rules_match_exact_or_subdomain_only`, `bypasses_oauth_sso_and_signed_urls`, `unwraps_redirectors_and_cleans_target`, `strips_universal_and_site_tracking_params`; `cargo test -p zen-shield-core url_cleaner` | A7 scenario below |
-| LAN guard: private/loopback/multicast/reserved IPv4/IPv6, obfuscated inet_aton, same-host local dev/allowlist allowed, DNS rebinding/CNAME | Rust `lan_guard::tests::detects_ipv4_ipv6_mapped_and_obfuscated_private_hosts`, `blocks_public_to_private_but_allows_same_origin_and_local_dev`, `catches_dns_rebinding_and_threatmetrix_cname` | A7 scenario below |
-| Referer cross-origin trim only; same-origin untouched; scheme/port differences count | Rust `headers::tests::trims_cross_origin_referer_but_keeps_same_origin`, `detects_scheme_and_port_origin_differences`; JS header mutation test | — |
-| Cut UA/canvas/content scripts/notifications; clean-URL context menu stays; F9 clear-cache stays | `shield-background.test.mjs` removed-features tests, context menu test, F9 test; `shield-popup.test.mjs` static no UA/canvas/scripts-count; `repo-hygiene.test.mjs` manifest permissions/CSP/no injected files | — |
-| Site wipe uses single valid `browsingData.remove({hostnames:[host]}, {cookies,localStorage,indexedDB,serviceWorkers})`; failure rejects -> `ok:false` `wipe_failed`; burn-on-close uses same API and swallows errors | `shield-background.test.mjs` site-wipe success/failure + burn-on-close API tests | — |
-| Corrupt stored snapshot shape dropped/cleared before init; core init failure with snapshot retries once without snapshot and becomes ready; valid snapshot passed/retained | `shield-background.test.mjs` snapshot-recovery suite (4 tests) | Rust `engine::tests::init_tolerates_all_malformed_snapshots_and_stays_usable`, `init_still_imports_valid_snapshot`, `import_state_rejects_malformed_without_corrupting_state` |
-| clearCache clears cache + reloads active http(s) tab, not internal pages | `shield-background.test.mjs` clearCache tests + F9 command test | — |
-| burn-on-close wipes only when last tab for host closes | `shield-background.test.mjs` "burn-on-close wipes only when the last tab..." | — |
-| Event-driven refresh; no 200ms polling/loops in background | `shield-background.test.mjs` "event-driven refresh..." (no setInterval, tabs/storage listeners); `shield-popup.test.mjs` "no polling timers..." | — |
-| Config persistence/migration in slim | `slim-baseline.test.mjs` config validation, migration, corrupt config tests; Rust profile/revert tests | — |
+| Schema 3 defaults: all 17 booleans, `tracking_threshold=3`, `dns_timeout_ms=25`, lists `[]` | `shield-background.test.mjs` "schema 3 defaults include every granular toggle..."; popup `DEFAULT_CONFIG` static test | — |
+| Migration from v2/old preserves valid values, fills new defaults, strips legacy/unknown, repairs bad types | `shield-background.test.mjs` migration + corrupt config tests; Rust `engine::tests::old_config_json_with_removed_ua_and_canvas_keys_deserializes`, `config_defaults_explicit_values_and_threshold_clamp` | — |
+| `updateConfig` accepts all new keys, clamps threshold 2..5 and DNS wait 10..250, invalid numbers fall back defaults, persists, updates core | `shield-background.test.mjs` updateConfig clamping/full-core-config tests; Rust `engine::tests::config_defaults_explicit_values_and_threshold_clamp`, `heuristic::tests::respects_and_clamps_tracking_threshold` | — |
+| `resetConfig` resets all non-list config to defaults and clears both lists; persisted; core notified | `shield-background.test.mjs` "resetConfig resets all non-list config..." | popup reset flow in `shield-popup.test.mjs` |
+| `getState` returns full config, enabled, host/isHttp, paused/burn, stats aggregation, domains | `shield-background.test.mjs` state shape/domain/pause/resume tests | — |
+| Core receives full config flags on init/update (incl. new toggles/threshold) | `shield-background.test.mjs` "core init/update receive full config flags..." | — |
+| Config update storage failure surfaces `storage_failed`/`config_failed`, old config kept | `shield-background.test.mjs` updateConfig storage failure test | — |
+| DNS race uses configured `dns_timeout_ms` (small 10ms, large 100ms, stored startup 15ms), timers cleared, fail-open, single-flight, negative cache, blocked cancel | `shield-background.test.mjs` DNS suite (9 tests) | Rust `lan_guard::tests::*`, `engine::tests::main_frame_dns_guard_requires_public_initiator` |
+| Init lifecycle: ready only on `ok:true`, timeout 2000ms, fail-open, retry re-init, no polling | `shield-background.test.mjs` init lifecycle, no polling tests | — |
+| Corrupt stored snapshot shape dropped/cleared; valid snapshot retained; core init failure with snapshot retried once with `snapshot:null` -> ready | `shield-background.test.mjs` snapshot recovery suite; Rust `engine::tests::init_tolerates_all_malformed_snapshots_and_stays_usable`, `init_still_imports_valid_snapshot`, `import_state_rejects_malformed_without_corrupting_state` | — |
+| Promoted learning (`promoted:true`) persists exported snapshot | `shield-background.test.mjs` promoted persistence tests; Rust `engine::tests::promoted_true_on_learning_across_all_three_commands`, `export_state_trims_old_records_and_caps_domains` | — |
+| Granular core toggles: URL strip/unwrap independent, heuristic learn cookies/query/etags/cname gates, threshold 2/3/5, `cookie_protection_enabled`, LAN private/rebind/cname independent | `core-fixtures.test.mjs` toggle fixture cross-links; Rust `url_cleaner::tests::clean_url_with_options_controls_strip_and_unwrap_independently`, `redirector_strip_and_unwrap_combinations`, `engine::tests::url_cleaner_config_toggles_in_clean_url_and_before_request`, `learn_cookies_toggle_gates_cookie_and_set_cookie_learning`, `learn_query_ids_toggle_gates_query_learning`, `learn_etags_toggle_gates_if_none_match_and_etag_learning`, `learn_cname_toggle_and_cname_block_toggle`, `tracking_threshold_values_2_3_5_control_promotion_point`, `cookie_protection_toggle_controls_strips_and_keeps_referer_trim`, `lan_private_ip_gate_controls_literal_checks`, `lan_dns_rebinding_and_cname_gates_are_independent`, `gpc_and_referer_trim_toggles` | — |
+| URL cleaner real-world rules: Netflix/Dropbox `s`/`t`, Amazon `ref` stripped + `th` kept, notamazon untouched, Spotify subdomains strip `si`, `/posts/authorized-dealers?utm_source=x` cleaned, OAuth exact segments bypass | `core-fixtures.test.mjs` URL fixture cross-check; Rust `url_cleaner::tests::site_rules_match_exact_or_subdomain_only`, `keeps_amazon_variant_params_and_filters_spotify_subdomains`, `oauth_bypass_matches_whole_path_segments`, `strips_universal_and_site_tracking_params`, `bypasses_oauth_sso_and_signed_urls`, `unwraps_redirectors_and_cleans_target` | — |
+| Main-frame public initiator passed/evaluated; ws/wss evaluated; header mutations; GPC/referer/cookieblock/Set-Cookie stats accurate | `shield-background.test.mjs` request/header pipeline tests; Rust `engine::tests::initiator_url_alias_and_main_frame_guard`, `cookieblock_strips_cookies_and_referer_and_keeps_gpc`, `stats_count_only_real_mutations`, `headers::tests::*` | — |
+| Wipe uses single valid `browsingData.remove({hostnames:[host]}, {cookies,localStorage,indexedDB,serviceWorkers})`; failure -> `ok:false wipe_failed`; burn-on-close same API + swallows errors; clearCache reloads active http(s) tab; F9 works | `shield-background.test.mjs` site actions/wipe/burn/cache tests | — |
+| Cut UA/canvas/content-script injection/notifications; context menu copy-clean-URL stays; manifest CSP `wasm-unsafe-eval` | `shield-background.test.mjs` removed-features/context menu tests; `repo-hygiene.test.mjs` manifest + CSS token tests | — |
+| WASM bridge ABI/bounds/dealloc/error normalization/init retry | `shield-wasm-bridge.test.mjs` (8 tests); Rust `zen-shield-wasm` alloc/json tests | — |
+| Wipe/message envelopes and `retry` return getState data | `shield-background.test.mjs` envelope/retry tests | — |
 
-## A4 — Popup UI spec (shield + slim)
+## B. zen-shield popup (Overview / Settings)
 
-| Gate 0 finding / requirement | Automated coverage | Manual / visual check |
+| Requirement | Automated coverage | Manual check |
 | --- | --- | --- |
-| Shield popup loading / ready / error states; friendly copy + Retry; error detail in `<details>` | `shield-popup.test.mjs` renders Starting, Protected, Protection unavailable + Retry recovery/failure | — |
-| Pause/resume copy + site message; internal page disables site controls; status pill `role=status` | `shield-popup.test.mjs` pause/resume, Internal page, aria/status static test | — |
-| Wipe confirm copy ("Clear cookies and storage for … You'll be signed out."), confirm/cancel flow, failure shown not success | `shield-popup.test.mjs` wipe confirm/failure, cancel/success | — |
-| Domain controls use text labels Allow / Block cookies / Block / Auto (no A/C/B) + aria-pressed, sends setDomainOverride | `shield-popup.test.mjs` domain override test (4 states) | visual check in smoke/manual |
-| Toggles send updateConfig; 7 contract booleans; no UA/canvas/scripts count | `shield-popup.test.mjs` toggle + static tests | — |
-| No inline scripts/handlers; all HTML control ids present and JS id refs resolve; single aria-live polite footer | `shield-popup.test.mjs` static cross-checks; `slim-baseline.test.mjs` ids/no inline; `repo-hygiene.test.mjs` CSS token test | — |
-| Focus not stolen / no rebuild while control focused; deferred render on focusout | `shield-popup.test.mjs` "background refresh does not steal focus..." | — |
-| No polling timers except toast; toast reverts | `shield-popup.test.mjs` "no polling timers..." | — |
-| Slim popup basic mode ("Basic mode", no gauge/memory numbers, compact hidden; engine_unavailable banner) | `slim-baseline.test.mjs` popup basic-mode + engine_unavailable tests | `python3 scripts/smoke-zen.py` + manual open popup |
-| Slim primary `#freeze-hidden` labeled "Freeze background tabs" (no `#freeze-other`); settings save without overwriting dirty/unrelated fields; allowlist/pinned/audible controls | `slim-baseline.test.mjs` popup actions + settings save test | — |
-| Unified tokens (`#f6f7f9/#0e1015`, accent etc.), `prefers-color-scheme: dark`, `color-scheme: light dark`, focus-visible, no dead threshold UI | `repo-hygiene.test.mjs` CSS tokens test; `slim-baseline.test.mjs` control tests | Manual 360px light/dark visual review in Zen (targets ≥32px, focus rings, contrast) |
+| Two-tab segmented navigation (`tab-overview`, `tab-settings`, tab panels), proper tab/panel aria, remembers active tab on refresh | `shield-popup.test.mjs` "tab switching toggles panels..." | `python3 scripts/smoke-zen.py` + visual check |
+| Overview: status/loading/error/Retry, site card host/Internal page, pause/resume, burn toggle, stats, domain rules Auto/Allow/Block cookies/Block with `setDomainOverride`, inline wipe confirm/failure/success, clear cache header action | `shield-popup.test.mjs` state/action/domain/wipe/clear-cache tests | — |
+| Settings covers every granular key: all 17 booleans, `tracking_threshold` select 2–5, `dns_timeout_ms` number 10–250; each sends single-key `updateConfig` patch; lists mapped via site pause/burn actions | `shield-popup.test.mjs` control wiring tests + static "every button/control is wired..." | — |
+| Sub-options disabled when parent module/master off with visible reason note/title/aria-disabled while values preserved; re-enable restores | `shield-popup.test.mjs` master-off + sub-options dependency tests, `renderGroupNotes` checks | — |
+| Reset all settings inline confirm: cancel safe, confirm sends `{type:"resetConfig"}`, updates UI/controls to defaults, success toast | `shield-popup.test.mjs` reset confirm test | — |
+| Invalid numeric input rejected with friendly toast, no config message | `shield-popup.test.mjs` threshold/dns validation test | — |
+| No polling timers except one-shot toast; focus not stolen; deferred render on focusout | `shield-popup.test.mjs` timers/focus tests | — |
+| No inline scripts/handlers; all ids/aria refs resolve; all controls wired (no dead controls); single aria-live polite footer; status role; no removed UA/canvas/scripts-count refs; CSS tokens + dark scheme/focus-visible | `shield-popup.test.mjs` static checks; `repo-hygiene.test.mjs` CSS token test | Manual 360px light/dark visual QA |
 
-## A5 — zen-slim baseline / power companion / packaging / installer
+## C. zen-slim baseline (schema 3, pure WebExtension, embedded CLI)
 
-| Gate 0 finding / requirement | Automated coverage | Manual / script check |
+| Requirement | Automated coverage | Manual / script check |
 | --- | --- | --- |
-| Baseline manifest permissions exactly `tabs`, `alarms`, `storage`; no `experiment_apis`, no `nativeMessaging`, no experiment-apis files, no engine/native code paths | `slim-baseline.test.mjs` manifest/purity tests; `repo-hygiene.test.mjs` dir checks | — |
-| Baseline config schema 2 defaults (`autoDiscardHidden=false`, `idleHiddenMinutes=60`, protections true); validation + clamp; legacy/corrupt config safety | `slim-baseline.test.mjs` config tests (default, validation/clamp, migration, corrupt, envelope) | — |
-| Idle tick only when `enabled && autoDiscardHidden`; discards only eligible (not active/discarded/pinned/audible/allowlisted suffix, old enough, http) | `slim-baseline.test.mjs` idle policy suite (5 tests); Rust `policy::tests::protects_active_audible_pinned_internal_and_allowlisted`, `allowlist_is_suffix_aware_and_not_raw_suffix`, `audible_protection_is_configurable` | — |
-| Manual `freezeHidden`/`freezeOther` discard eligible non-active background tabs (`tab.hidden` ignored), protections/allowlist honored, counts/lastAction; idle alarm scheduled only on opt-in | `slim-baseline.test.mjs` manual freeze + alarm tests | — |
-| Power absent/missing experiment API -> basic mode (`power.memory=null`, error `engine_unavailable` where applicable), `compact` error envelopes; retry/getState envelopes; storage failure -> `storage_failed`; updateConfig pushes `powerPolicy` | `slim-baseline.test.mjs` config/messages/power-mode tests; `slim-power.test.mjs` missing-engine tests | — |
-| Power manifest: ID `zen-slim-power@neonbrowser.org`, `experiment_apis`, `nativeMessaging`, tabs/storage/alarms, experiment-apis files present | `slim-power.test.mjs` manifest/artifacts tests | — |
-| Power external messages `powerState`, `powerCompact`, `powerPressureDiscard`, `powerPolicy`; sender.id required (`zen-slim@neonbrowser.org` / `zen-slim-power@neonbrowser.org`); power tick pulls baseline policy via `powerPolicyRequest`, honors `enabled:false`, uses pushed policy fallback; compaction 15s timeout | `slim-power.test.mjs` external-message + tick/policy suite; `slim-baseline.test.mjs` 15s compact timeout + external sender tests | — |
-| Power config strict finite positive numbers/booleans (`powerConfig`); split-view detection via `linkedBrowser.closest(".browserSidebarContainer")` `zen-split` | `slim-power.test.mjs` powerConfig validation test, experiment-API split-view test | — |
-| Native host missing/disconnect clears memory, `connected=false`, no stale values; no host contact until needed; host timeout handling | `slim-power.test.mjs` disconnect + missing-host tests; baseline absent-mode test | `python3 scripts/zen-slim-power.py status --home <tmp>` reports MISSING |
-| Healthy RAM -> freed 0; pressure only when PSS > ceiling or avail < min; eligible-only discards respecting pinned/audible/allowlist/active/discarded/non-http; cap | `slim-power.test.mjs` five pressure-discard tests; Rust `policy::tests::idle_tabs_are_not_discarded_when_ram_is_healthy`, `pressure_evicts_single_heaviest_tab...`, `protects_native_zen_split_glance_essential_pip_webrtc_beforeunload` | — |
-| No URLs/titles/page content sent to native host or logged; host receives ping/memory only-ish; framing matches Rust host | `slim-power.test.mjs` "no URLs/titles/page content..." (intercepts connectNative + sendNativeMessage, checks keys + logs) | Rust `host::tests::frame_roundtrip_and_ping_matches_contract`, `memory_response_has_contract_fields_only`, `host_log_never_records_urls_or_titles`, `rejects_empty_and_oversized_frames` |
-| Installer `zen-slim-power.py {status,install,uninstall}` explicit `--yes`, per-profile, marked prefs block includes `extensions.autoDisableScopes=0`, temp HOME/profile safe, marker substring elsewhere harmless, idempotent, rollback on failure restores files, uninstall removes all three prefs and restores user.js exactly | `repo-hygiene.test.mjs` installer suite (3 tests: install/uninstall, marker-substring/idempotency, rollback) | Explicit shell check: `python3 scripts/zen-slim-power.py status --profile-dir "$TMP/prof" --home "$TMP/home"` |
-| Packaging scripts no `--offline`; package-slim baseline omits experiment-apis; package-ext alias; power includes them; package.json test/lint wired | `repo-hygiene.test.mjs` packaging suite | `bash scripts/package-shield.sh && bash scripts/package-ext.sh && bash scripts/package-slim-power.sh` |
-| Benchmark script never writes real `$HOME`; uses temp HOME + temp host-manifest-dir; `--help` touches nothing | `repo-hygiene.test.mjs` benchmark test (static + temp HOME --help) | `python3 scripts/benchmark-zen.py --help` |
-| All Python scripts compile; sizes sanity script/helper files present | `repo-hygiene.test.mjs` py_compile + helper tests | `bash scripts/check-sizes.sh`; `node scripts/bench-latency.mjs` |
+| Power companion removed: manifest permissions exactly `tabs, alarms, storage`; no experiment_apis/nativeMessaging/host; no power constants/messages/UI/memory/gauge/compact refs; power extension & scripts deleted | `slim-baseline.test.mjs` manifest/purity tests; `repo-hygiene.test.mjs` removed dirs/scripts tests | — |
+| Config schema 3 defaults `{enabled:true, autoDiscardHidden:true, idleHiddenMinutes:60, protectPinned:true, protectAudible:true, allowlistHosts:[]}` | `slim-baseline.test.mjs` defaults/getState tests | — |
+| Migration schema<=2 preserves stored values, missing autoDiscardHidden defaults true, legacy keys dropped; clamp 15–720; strict booleans; sanitize list; corrupt config safe; `storage_failed` on save failure | `slim-baseline.test.mjs` config tests | — |
+| Idle alarm default on; discards only old eligible non-active http tabs; protections/allowlist suffix honored; disabled/auto-off clears alarm/suppresses; startup disabled schedules none | `slim-baseline.test.mjs` idle policy suite (6 tests) | — |
+| Manual freezeHidden (alias freezeOther) discards eligible non-active background tabs (`tab.hidden` ignored), respects pinned/audible/allowlist, active/discarded never touched, counts/lastAction, no power mode | `slim-baseline.test.mjs` manual freeze suite (4 tests) | — |
+| Message envelopes getState/updateConfig/action/retry; no power fields; no external listener or outgoing extension messages; unknown/compact actions error cleanly | `slim-baseline.test.mjs` messages/action tests | — |
+| Popup: "Zen Slim" header, status pill "Sleeping tabs"/"Paused", real Total/Sleeping/Eligible tiles, primary "Freeze background tabs", no power/gauge/compact/memory UI; settings enabled/auto-discard/idle minutes 15–720/protect pinned/audible/allowlist/save; dirty edits preserved across refresh; save sends full patch without overwriting unrelated fields; invalid host toast; storage error toast; failed getState banner + Retry; no polling; no inline script/ids resolve | `slim-baseline.test.mjs` popup suite (11 tests) | Manual light/dark visual check |
+| Rust CLI embed/revert: `embed` copies XPI, writes managed block with unsigned prefs (no experiments pref), idempotent, dry-run, preserves unrelated prefs; `revert` removes block/XPI/legacy host artifacts; profile discovery via explicit/env/profiles.ini candidates/flatpak/snap/install sections; presets balanced/aggressive | `PATH=/usr/bin:$PATH cargo test -p zen-slim profile presets` — tests `embed_creates_managed_block_copies_xpi_and_is_idempotent`, `dry_run_does_not_touch_profile`, `revert_preserves_unrelated_edits_and_removes_xpis_and_legacy_artifacts`, `revert_removes_empty_user_js_and_power_xpi`, `resolve_profile_prefers_explicit_then_env`, `discovers_default_profile_from_profiles_ini_candidates`, `discovers_first_profile_with_prefs_when_no_default_flag`, `discovers_flatpak_snap_and_install_sections`, `missing_profiles_ini_is_a_clear_error`, `embedded_slim_block_has_unsigned_prefs_without_experiments`, `shield_block_adds_native_privacy_prefs`, `merge_and_strip_preserve_user_lines`, `malformed_unterminated_block_is_left_intact`, `end_marker_without_start_is_untouched` | `bash scripts/embed-zen-slim.sh --profile <temp-profile>` then `target/release/zen-slim revert --profile <temp>` |
+| Embed script exists/executable, runs `package-slim.sh`/`zen-slim embed`, bash -n clean | `repo-hygiene.test.mjs` packaging/bash -n tests | `bash scripts/embed-zen-slim.sh --help`? (script passes args to CLI) |
 
-## A7 — Real-world safety scenarios
+## D. Packaging, benchmark, latency, CI
+
+| Requirement | Automated coverage | Manual / script check |
+| --- | --- | --- |
+| Package scripts `package-shield.sh`/`package-ext.sh`/`package-slim.sh` exist, executable embed, no `--offline`; baseline zip omits experiment-apis; power scripts/dirs deleted | `repo-hygiene.test.mjs` packaging/removal tests | `bash scripts/package-shield.sh && bash scripts/package-ext.sh` |
+| Package.json test/lint wired, no power scripts or offline; all shell scripts `bash -n`; all Python scripts py_compile | `repo-hygiene.test.mjs` | `python3 -m py_compile scripts/*.py && bash -n scripts/*.sh` |
+| benchmark-zen.py: no Path.home/host-manifest-dir/power refs; uses `zen-slim embed`, temp profile/HOME isolation, `--scenarios`, `--json-out`; `--help` touches no HOME | `repo-hygiene.test.mjs` benchmark tests | `python3 scripts/benchmark-zen.py --help`; full run with `--json-out` |
+| bench-latency.mjs `--json` shape `{meta:{n,wasm_bytes,node},cases:[{name,avg_us,p50_us,p95_us}]}` with >=6 cases covering on_before_request (x2), on_before_send_headers, on_headers_received, clean_url, on_dns_resolved | `repo-hygiene.test.mjs` "bench-latency.mjs --json emits..." spawns real script with `--n 5 --json` | `node scripts/bench-latency.mjs --n 500 --json` |
+| smoke-zen.py no `--power`/power refs, expects shield+slim addon ids, temp HOME/profile | `repo-hygiene.test.mjs` smoke/CI test | `python3 scripts/smoke-zen.py` |
+| CI references valid scripts/files, runs cargo test/npm test/smoke, no power refs; CONTRIBUTING/scripts contain no removed power tooling refs | `repo-hygiene.test.mjs` smoke/CI/refs test | — |
+| check-sizes.sh keeps wasm<=230KiB and slim binary<=3MiB, no power XPI | `repo-hygiene.test.mjs` check-sizes test | `bash scripts/check-sizes.sh` after packaging |
+| Shield manifest perms/CSP/no notifications; shared light/dark CSS tokens across shield+slim popups | `repo-hygiene.test.mjs` manifest/CSS tests | Manual dark/light visual QA |
+
+## E. Real-world safety scenarios (A7 carry-over)
 
 | Scenario | Automated check | Manual / script check |
 | --- | --- | --- |
-| Netflix/Dropbox `s`/`t` params preserved; Amazon `ref`/tracking stripped and `th` kept; `notamazon.com` untouched; Spotify subdomains strip `si`; `/posts/authorized-dealers?utm_source=x` cleaned; OAuth exact-segment bypass | `core-fixtures.test.mjs` (fixture `tests/fixtures/url_cleaner_cases.json` cross-linked to Rust tests); `cargo test -p zen-shield-core url_cleaner` (`site_rules_match_exact_or_subdomain_only`, `keeps_amazon_variant_params_and_filters_spotify_subdomains`, `oauth_bypass_matches_whole_path_segments`, `strips_universal_and_site_tracking_params`) | Optional browser smoke with local pages |
-| Tab safety: never discard active; respect pinned/audible/discarded/allowlist suffix; power/native protected tabs; no re-discard | `slim-baseline.test.mjs` idle/manual freeze suites; `slim-power.test.mjs` pressure suite; Rust `policy::tests::protects_*`, `allowlist_is_suffix_aware...`, `audible_protection_is_configurable` | `python3 scripts/smoke-zen.py` |
-| Corrupt config: malformed legacy/corrupt storage values and corrupt snapshots do not crash; defaults/migration applied safely; snapshot cleared/retried | `shield-background.test.mjs` corrupt config + migration + snapshot recovery; `slim-baseline.test.mjs` corrupt config + migration; Rust `presets::tests::malformed_unterminated_block_is_left_intact`, `end_marker_without_start_is_untouched`; `profile::tests::revert_leaves_malformed_block_and_removes_host_artifacts` | Manual edit storage values in about:debugging + reopen popup |
-| Missing host: baseline without power companion stays basic/no gauge; power host absent/disconnect reports offline/no stale memory; installer status reports missing artifacts | `slim-baseline.test.mjs` power absent/basic tests; `slim-power.test.mjs` missing host + disconnect tests; `repo-hygiene.test.mjs` installer status tests | `python3 scripts/zen-slim-power.py status --profile-dir <p> --home <tmp>` |
-| Clean uninstall: manifest/host binary/profile XPI/marked prefs removed, user prefs retained, idempotent | `repo-hygiene.test.mjs` installer integration test (real temp HOME/profile, asserts exact user.js restoration + repeated uninstall) | `python3 scripts/zen-slim-power.py uninstall --profile-dir <p> --home <tmp>`; Rust `profile::tests::revert_cleans_host_manifest_symlink_and_added_prefs`, `revert_removes_created_user_js_and_custom_manifest_dir` |
-| Wipe failure safety: never report success if browsingData fails/partially fails; cache reload only http(s) active tab | `shield-background.test.mjs` wipe success/failure/partial + clearCache tests; `shield-popup.test.mjs` wipe failure toast | — |
-| LAN/DNS rebinding/obfuscated IP safety including main-frame and ws/wss | Rust `lan_guard::tests::*`; `shield-background.test.mjs` main-frame initiator + DNS + ws tests | `python3 scripts/smoke-zen.py` (loopback fetch to `0x7f000001` blocked) |
+| Netflix/Dropbox `s`/`t` preserved; Amazon `th` kept, `ref`/tracking stripped; `notamazon.com` untouched; Spotify subdomains strip `si`; `/posts/authorized-dealers?utm_source=x` cleaned; OAuth exact path bypass | `core-fixtures.test.mjs` + Rust `url_cleaner` tests | Optional browser smoke with local pages |
+| Tab safety: active/discarded/pinned/audible/allowlist suffix never discarded; hidden flag ignored; manual freeze and idle share protections; no-op repeat 0 | `slim-baseline.test.mjs` idle/manual suites | `python3 scripts/smoke-zen.py` |
+| Corrupt config & snapshot: bad storage types/shapes don't crash; defaults/migration applied; bad snapshot cleared and init retried; corrupt user.js marker blocks untouched | `shield-background.test.mjs` corrupt config + snapshot recovery; `slim-baseline.test.mjs` corrupt config; Rust `engine::tests::init_tolerates_all_malformed_snapshots_and_stays_usable`, `presets::tests::malformed_unterminated_block_is_left_intact`, `end_marker_without_start_is_untouched` | Edit storage values in about:debugging + reopen popup |
+| Missing/removed privileged host: no power bridge/native host/experiment API in repo or manifests; slim works with tabs/alarms/storage only; `compact` action rejected; no external listener | `slim-baseline.test.mjs` purity/messages tests; `repo-hygiene.test.mjs` deleted files/dirs; Rust `profile::tests::revert_removes_empty_user_js_and_power_xpi` cleanup | `grep -R` for deleted power scripts; `web-ext lint` |
+| Clean embed/revert: temp profile user.js managed block with `xpinstall.signatures.required=false` + `extensions.autoDisableScopes=0` and no experiments pref; XPI copied; revert preserves unrelated edits and removes XPI/legacy host artifacts | Rust `profile`/`presets` tests; `repo-hygiene.test.mjs` embed script checks | Temp HOME/profile command in Commands table |
+| Wipe failure safety: single hostnames call, failure rejects -> `wipe_failed`; burn-on-close best-effort; clearCache only reloads active http(s) | `shield-background.test.mjs` site/wipe/burn/cache tests | — |
+| DNS/LAN/rebinding/obfuscated IP/main-frame/ws safety | Rust `lan_guard`/`engine` tests; `shield-background.test.mjs` main-frame/DNS/ws tests | `python3 scripts/smoke-zen.py` |
 
-## Rust coverage gaps / notes (T1 observation; crate source not edited)
+## Rust / test coverage notes
 
-- `zen-slim` `host.rs` has framing/unit tests but no stdio integration test spawning
-  the host binary with length-prefixed frames; JS power tests cover the extension side
-  with fake native messaging. Recommend an integration test around `main`/stdin-stdout.
-- `zen-slim` `main.rs` CLI commands have no direct integration tests; `profile` and
-  `policy` logic are covered indirectly. Installer/apply CLI behavior is covered by JS
-  installer test and smoke script rather than Rust tests.
-- `zen-shield-wasm` has ABI allocation/roundtrip tests, but no Rust-side test for
-  `shield_call` receiving an out-of-bounds pointer/length (JS bridge bounds tests cover
-  the JS side; host/WASM side relies on core JSON handling).
-- `zen-shield-core` lacks a direct test for malformed JSON `init`/snapshot payloads
-  beyond the wasm roundtrip malformed-input test and engine config serde test.
-- Browser-level behavior (real webRequest timing, popup rendering/theme/focus in Zen)
-  is only covered by `scripts/smoke-zen.py`/manual QA; no Playwright dependency by design.
-
-
-## Wave 3 regression additions (R1/R2 blockers)
-
-- Power tick policy: `slim-power.test.mjs` — pulls baseline via `powerPolicyRequest`,
-  no discards when policy unavailable or `enabled:false`, tick honors
-  allowlist/pinned/audible, `powerPolicy` push normalized and used as fallback,
-  unauthorized sender -> `forbidden`.
-- Split-view: `slim-power.test.mjs` executes the real
-  `experiment-apis/zenSlimEngine.js` with a fake browser window and asserts
-  `linkedBrowser.closest(".browserSidebarContainer")` `zen-split` detection.
-- Missing experiment API: `slim-power.test.mjs` asserts
-  `{connected:false,error:"engine_unavailable",memory:null}`, compact error, no
-  discards, no native host contact; `slim-baseline.test.mjs` popup shows Basic mode
-  + "Power engine unavailable" banner, never "Memory manager active".
-- Shield snapshot recovery: `shield-background.test.mjs` malformed shape cleared,
-  valid snapshot retained, init snapshot failure retried once with `snapshot:null`.
-- Slim sender/config/UI updates: external sender.id checks, strict
-  `powerConfig` validation, `freezeHidden`/`freezeOther` background-tab
-  eligibility, `#freeze-hidden` copy, 15s compact timeout, `storage_failed`.
-- Installer: `extensions.autoDisableScopes=0` in block, line-exact markers with
-  marker substring elsewhere in user.js, rollback restoring pre-existing
-  binary/manifest and leaving user.js untouched, uninstall strips all three prefs.
-- Shield wipe/burn: single `hostnames` API call, `wipe_failed` error on reject,
-  burn-on-close uses same API and suppresses failure.
+- Slim Rust tests now cover embed/revert/profile discovery/presets; deleted `host`/`proc_mem`/`policy` tests are gone with their modules.
+- JS core fixtures are static cross-links because Node cannot execute the Rust core
+  without a built wasm artifact; runtime behavior is asserted by `cargo test`.
+- Browser-level timing/rendering is covered by `scripts/smoke-zen.py` and manual QA,
+  not a browser automation dependency.

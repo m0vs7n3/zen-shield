@@ -12,6 +12,51 @@ import {
 const ACTIVE_HTTP_TAB = { id: 1, windowId: 1, active: true, url: "https://news.test/article", title: "News" };
 const SITE_ORIGIN = "https://site.test/";
 
+const SHIELD_DEFAULTS = {
+  schema: 3,
+  enabled: true,
+  url_cleaner_enabled: true,
+  url_strip_params: true,
+  url_unwrap_redirects: true,
+  heuristic_enabled: true,
+  heuristic_learn_cookies: true,
+  heuristic_learn_query_ids: true,
+  heuristic_learn_etags: true,
+  heuristic_learn_cname: true,
+  tracking_threshold: 3,
+  strict_block_learned: false,
+  cookie_protection_enabled: true,
+  lan_guard_enabled: true,
+  lan_block_private_ips: true,
+  lan_block_dns_rebinding: true,
+  lan_block_cname_cloaking: true,
+  gpc_enabled: true,
+  referer_trim_enabled: true,
+  allowlist_hosts: [],
+  burn_on_close_hosts: [],
+  dns_timeout_ms: 25,
+};
+
+const BOOLEAN_CONFIG_KEYS = [
+  "enabled",
+  "url_cleaner_enabled",
+  "url_strip_params",
+  "url_unwrap_redirects",
+  "heuristic_enabled",
+  "heuristic_learn_cookies",
+  "heuristic_learn_query_ids",
+  "heuristic_learn_etags",
+  "heuristic_learn_cname",
+  "strict_block_learned",
+  "cookie_protection_enabled",
+  "lan_guard_enabled",
+  "lan_block_private_ips",
+  "lan_block_dns_rebinding",
+  "lan_block_cname_cloaking",
+  "gpc_enabled",
+  "referer_trim_enabled",
+];
+
 function withCore(h, overrides = {}) {
   h.coreHandler = (req, idx, harness) => {
     const fn = overrides[req && req.cmd];
@@ -194,6 +239,218 @@ describe("zen-shield background: config, state and envelopes", () => {
     const cfg2 = (await h.sendMessage({ type: "getState" })).data.config;
     assert.equal(cfg2.gpc_enabled, true);
     assert.ok(!Object.keys(cfg2).some((k) => k.startsWith("ua_") || k.includes("canvas")));
+  });
+
+  test("schema 3 defaults include every granular toggle, threshold and dns timeout", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const res = await h.sendMessage({ type: "getState" });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.data.config, SHIELD_DEFAULTS, "full default config shape and values");
+    assert.deepEqual(h.storageStore.config, SHIELD_DEFAULTS, "migrated defaults persisted");
+    const initCall = h.wasm.calls.find((c) => c.cmd === "init");
+    assert.ok(initCall && initCall.config, "init passes config");
+    for (const key of BOOLEAN_CONFIG_KEYS) {
+      assert.equal(initCall.config[key], SHIELD_DEFAULTS[key], `init config ${key}`);
+    }
+    assert.equal(initCall.config.tracking_threshold, 3);
+  });
+
+  test("schema 2/old migration preserves valid values, fills new defaults, strips legacy and repairs types", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: {
+        config: {
+          schema: 2,
+          enabled: true,
+          heuristic_enabled: false,
+          url_cleaner_enabled: false,
+          referer_trim_enabled: false,
+          gpc_enabled: "yes",
+          strict_block_learned: true,
+          allowlist_hosts: ["Example.COM", "bad host", "ok.test"],
+          burn_on_close_hosts: ["burn.test"],
+          ua_global: "chrome-120",
+          ua_per_domain: { "example.com": "chrome" },
+          canvas_noise_hosts: ["example.com"],
+          unknown_key: 42,
+        },
+      },
+    });
+    await h.flush();
+    const cfg = (await h.sendMessage({ type: "getState" })).data.config;
+    assert.equal(cfg.schema, 3);
+    assert.equal(cfg.heuristic_enabled, false, "valid old boolean preserved");
+    assert.equal(cfg.url_cleaner_enabled, false);
+    assert.equal(cfg.referer_trim_enabled, false);
+    assert.equal(cfg.strict_block_learned, true);
+    assert.equal(cfg.gpc_enabled, true, "wrong-type boolean repaired to default");
+    assert.deepEqual(cfg.allowlist_hosts, ["example.com", "ok.test"], "invalid host dropped, host lowercased");
+    assert.deepEqual(cfg.burn_on_close_hosts, ["burn.test"]);
+    for (const key of [
+      "url_strip_params",
+      "url_unwrap_redirects",
+      "heuristic_learn_cookies",
+      "heuristic_learn_query_ids",
+      "heuristic_learn_etags",
+      "heuristic_learn_cname",
+      "cookie_protection_enabled",
+      "lan_guard_enabled",
+      "lan_block_private_ips",
+      "lan_block_dns_rebinding",
+      "lan_block_cname_cloaking",
+      "enabled",
+    ]) {
+      assert.equal(cfg[key], true, `new/old default ${key}`);
+    }
+    assert.equal(cfg.tracking_threshold, 3);
+    assert.equal(cfg.dns_timeout_ms, 25);
+    assert.deepEqual(Object.keys(cfg).sort(), Object.keys(SHIELD_DEFAULTS).sort(), "no legacy/unknown keys remain");
+    assert.ok(h.storageStore.config && h.storageStore.config.schema === 3, "migrated config persisted");
+  });
+
+  test("updateConfig accepts every new toggle/list/number key and clamps numbers", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const patch = {
+      url_strip_params: false,
+      url_unwrap_redirects: false,
+      heuristic_learn_cookies: false,
+      heuristic_learn_query_ids: false,
+      heuristic_learn_etags: false,
+      heuristic_learn_cname: false,
+      cookie_protection_enabled: false,
+      lan_block_private_ips: false,
+      lan_block_dns_rebinding: false,
+      lan_block_cname_cloaking: false,
+      tracking_threshold: 4,
+      dns_timeout_ms: 40,
+    };
+    let res = await h.sendMessage({ type: "updateConfig", patch });
+    assert.equal(res.ok, true);
+    for (const [k, v] of Object.entries(patch)) {
+      assert.equal(res.data.config[k], v, `updateConfig accepted ${k}`);
+    }
+    assert.equal(h.storageStore.config.url_strip_params, false);
+    assert.equal(h.storageStore.config.tracking_threshold, 4);
+    assert.equal(h.storageStore.config.dns_timeout_ms, 40);
+    const cfg = (await h.sendMessage({ type: "getState" })).data.config;
+    assert.equal(cfg.schema, 3);
+
+    for (const [value, expected] of [[1, 2], [0, 2], [9, 5], [2, 2], [5, 5], [4, 4]]) {
+      res = await h.sendMessage({ type: "updateConfig", patch: { tracking_threshold: value } });
+      assert.equal(res.ok, true);
+      assert.equal(res.data.config.tracking_threshold, expected, `tracking_threshold ${value} -> ${expected}`);
+    }
+    for (const [value, expected] of [[1, 10], [9, 10], [999, 250], [10, 10], [250, 250], [77, 77]]) {
+      res = await h.sendMessage({ type: "updateConfig", patch: { dns_timeout_ms: value } });
+      assert.equal(res.ok, true);
+      assert.equal(res.data.config.dns_timeout_ms, expected, `dns_timeout_ms ${value} -> ${expected}`);
+    }
+    // Invalid numbers fall back to defaults.
+    await h.sendMessage({ type: "resetConfig" });
+    res = await h.sendMessage({ type: "updateConfig", patch: { tracking_threshold: "abc", dns_timeout_ms: null } });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.config.tracking_threshold, 3, "invalid threshold falls back to 3");
+    assert.equal(res.data.config.dns_timeout_ms, 25, "invalid dns timeout falls back to 25");
+  });
+
+  test("core init/update receive full config flags including new granular keys", async () => {
+    const initial = {
+      schema: 2,
+      url_strip_params: false,
+      heuristic_learn_cookies: false,
+      lan_block_dns_rebinding: false,
+      tracking_threshold: 5,
+      dns_timeout_ms: 60,
+      cookie_protection_enabled: false,
+    };
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { config: initial },
+    });
+    await h.flush();
+    const initCall = h.wasm.calls.find((c) => c.cmd === "init");
+    assert.ok(initCall);
+    for (const [k, v] of Object.entries(initial)) {
+      if (k === "schema") continue;
+      assert.equal(initCall.config[k], v, `init core config ${k}`);
+    }
+    const patch = {
+      url_strip_params: true,
+      heuristic_learn_query_ids: false,
+      lan_block_cname_cloaking: false,
+      tracking_threshold: 2,
+      dns_timeout_ms: 10,
+    };
+    const res = await h.sendMessage({ type: "updateConfig", patch });
+    assert.equal(res.ok, true);
+    const updCall = h.wasm.calls.filter((c) => c.cmd === "update_config" || c.cmd === "updateConfig").at(-1);
+    assert.ok(updCall, "core update_config called");
+    for (const [k, v] of Object.entries(patch)) {
+      assert.equal(updCall.config[k], v, `update core config ${k}`);
+    }
+    assert.equal(updCall.config.cookie_protection_enabled, false, "unpatched flag retained in core update");
+  });
+
+  test("resetConfig resets all non-list config to defaults and clears lists; persisted and sent to core", async () => {
+    const nonDefaults = {
+      schema: 3,
+      enabled: false,
+      url_cleaner_enabled: false,
+      url_strip_params: false,
+      url_unwrap_redirects: false,
+      heuristic_enabled: false,
+      heuristic_learn_cookies: false,
+      heuristic_learn_query_ids: false,
+      heuristic_learn_etags: false,
+      heuristic_learn_cname: false,
+      tracking_threshold: 5,
+      strict_block_learned: true,
+      cookie_protection_enabled: false,
+      lan_guard_enabled: false,
+      lan_block_private_ips: false,
+      lan_block_dns_rebinding: false,
+      lan_block_cname_cloaking: false,
+      gpc_enabled: false,
+      referer_trim_enabled: false,
+      allowlist_hosts: ["pause.test"],
+      burn_on_close_hosts: ["burn.test"],
+      dns_timeout_ms: 200,
+    };
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { config: nonDefaults },
+    });
+    await h.flush();
+    const res = await h.sendMessage({ type: "resetConfig" });
+    assert.equal(res.ok, true, "resetConfig envelope ok");
+    assert.ok(res.data && res.data.config, "returns data.config");
+    assert.deepEqual(res.data.config, SHIELD_DEFAULTS);
+    assert.deepEqual((await h.sendMessage({ type: "getState" })).data.config, SHIELD_DEFAULTS);
+    assert.deepEqual(h.storageStore.config, SHIELD_DEFAULTS, "reset persisted");
+    const updCall = h.wasm.calls.filter((c) => c.cmd === "update_config" || c.cmd === "updateConfig").at(-1);
+    assert.ok(updCall, "core notified of reset config");
+    assert.equal(updCall.config.enabled, true);
+    assert.equal(updCall.config.url_strip_params, true);
+    assert.equal(updCall.config.tracking_threshold, 3);
+    assert.deepEqual(updCall.config.allowlist_hosts, []);
+  });
+
+  test("updateConfig storage failure returns error envelope and keeps old config", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async () => {
+      throw new Error("quota");
+    };
+    const res = await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: false } });
+    assert.equal(res.ok, false, "storage failure surfaces error");
+    assert.ok(["storage_failed", "config_failed"].includes(res.error.code), `error code ${res.error.code}`);
+    assert.equal(typeof res.error.message, "string");
+    h.browser.storage.local.set = origSet;
+    const st = await h.sendMessage({ type: "getState" });
+    assert.equal(st.data.config.gpc_enabled, true, "old config retained after failed save");
   });
 
   test("corrupt stored config values fall back safely without crashing", async () => {
@@ -652,6 +909,79 @@ describe("zen-shield background: DNS guard", () => {
     clock.tick(50);
     await h.flush();
     assert.equal(clock.pending().length, 0, "no lingering DNS timer after timeout path");
+  });
+
+  test("DNS race uses configured small dns_timeout_ms (10ms) not hard-coded 25ms", async () => {
+    const clock = new FakeClock();
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], clock });
+    await h.flush();
+    await h.sendMessage({ type: "updateConfig", patch: { dns_timeout_ms: 10 } });
+    let resolveDns;
+    h.dnsHandler = () =>
+      new Promise((resolve) => {
+        resolveDns = resolve;
+      });
+    let settled = false;
+    const p = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "fast-timeout" }));
+    p.then(() => { settled = true; });
+    await h.flush();
+    clock.tick(9);
+    await h.flush();
+    assert.equal(settled, false, "not settled before configured 10ms timeout");
+    clock.tick(3);
+    await h.flush();
+    assert.equal(settled, true, "settled once configured 10ms timeout elapses");
+    const res = await p;
+    assert.ok(!res || res.cancel !== true, "configured timeout fails open");
+    if (resolveDns) resolveDns({ addresses: ["93.184.216.34"], canonicalName: "" });
+    await h.flush();
+    clock.tick(50);
+    await h.flush();
+    assert.equal(clock.pending().length, 0, "no leaked configured DNS timeout timer");
+  });
+
+  test("DNS race uses configured large dns_timeout_ms (100ms) beyond old 25ms cap", async () => {
+    const clock = new FakeClock();
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], clock });
+    await h.flush();
+    await h.sendMessage({ type: "updateConfig", patch: { dns_timeout_ms: 100 } });
+    h.dnsHandler = () => new Promise(() => {});
+    let settled = false;
+    const p = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "slow-timeout" }));
+    p.then(() => { settled = true; });
+    await h.flush();
+    clock.tick(30);
+    await h.flush();
+    assert.equal(settled, false, "must still wait past old 25ms default");
+    clock.tick(80);
+    await h.flush();
+    assert.equal(settled, true, "settles after configured 100ms timeout");
+    const res = await p;
+    assert.ok(!res || res.cancel !== true, "large timeout eventually fails open");
+    assert.equal(clock.pending().length, 0, "timer cleared after timeout path");
+  });
+
+  test("stored dns_timeout_ms is applied to DNS race at startup", async () => {
+    const clock = new FakeClock();
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      clock,
+      initialStorage: { config: { dns_timeout_ms: 15 } },
+    });
+    await h.flush();
+    h.dnsHandler = () => new Promise(() => {});
+    let settled = false;
+    const p = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "stored-timeout" }));
+    p.then(() => { settled = true; });
+    await h.flush();
+    clock.tick(14);
+    await h.flush();
+    assert.equal(settled, false);
+    clock.tick(3);
+    await h.flush();
+    assert.equal(settled, true);
+    const res = await p;
+    assert.ok(!res || res.cancel !== true);
   });
 
   test("blocked DNS cancels and negative cache prevents repeated resolves", async () => {

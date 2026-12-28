@@ -1,0 +1,94 @@
+{
+  "description": "Granular privacy toggle expectations for zen-shield schema 3. Runtime behavior is asserted by Rust unit tests in crates/zen-shield-core (and background wiring tests in shield-background.test.mjs); this fixture pins the feature matrix and required identifiers for static cross-checking.",
+  "cases": [
+    {
+      "name": "url_strip_params_off",
+      "feature": "url_strip_params",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "clean_url_with_options keeps tracking params when strip_params=false, still unwraps redirects if enabled",
+      "rust_test": "url_cleaner_config_toggles_in_clean_url_and_before_request"
+    },
+    {
+      "name": "url_unwrap_redirects_off",
+      "feature": "url_unwrap_redirects",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "clean_url_with_options leaves redirector URLs unchanged when unwrap_redirects=false",
+      "rust_test": "clean_url_with_options_controls_strip_and_unwrap_independently"
+    },
+    {
+      "name": "heuristic_learn_cookies_off",
+      "feature": "heuristic_learn_cookies",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "Cookie and Set-Cookie entropy learning gates off while enforcement remains",
+      "rust_test": "learn_cookies_toggle_gates_cookie_and_set_cookie_learning"
+    },
+    {
+      "name": "heuristic_learn_query_ids_off",
+      "feature": "heuristic_learn_query_ids",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "query-ID learning/promotion gates off",
+      "rust_test": "learn_query_ids_toggle_gates_query_learning"
+    },
+    {
+      "name": "heuristic_learn_etags_off",
+      "feature": "heuristic_learn_etags",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "If-None-Match and ETag re-identification learning gates off",
+      "rust_test": "learn_etags_toggle_gates_if_none_match_and_etag_learning"
+    },
+    {
+      "name": "heuristic_learn_cname_off",
+      "feature": "heuristic_learn_cname",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "CNAME cloaking learning gates off (static known list remains best-effort)",
+      "rust_test": "learn_cname_toggle_and_cname_block_toggle"
+    },
+    {
+      "name": "tracking_threshold_values",
+      "feature": "tracking_threshold",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "values": [
+        2,
+        3,
+        5
+      ],
+      "expected": "promotion requires >= threshold distinct first parties, clamped 2..=5; default 3",
+      "rust_test": "tracking_threshold_values_2_3_5_control_promotion_point"
+    },
+    {
+      "name": "cookie_protection_enabled_off",
+      "feature": "cookie_protection_enabled",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "Cookie/Referer and Set-Cookie strips skipped for Cookieblock; cookieblocked stat not incremented; Block cancellation unaffected",
+      "rust_test": "cookie_protection_toggle_controls_strips_and_keeps_referer_trim"
+    },
+    {
+      "name": "lan_block_private_ips_off",
+      "feature": "lan_block_private_ips",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "literal/private target check skipped independently in before-request and DNS result",
+      "rust_test": "lan_private_ip_gate_controls_literal_checks"
+    },
+    {
+      "name": "lan_block_dns_rebinding_off",
+      "feature": "lan_block_dns_rebinding",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "resolved-IP private rebinding check skipped independently",
+      "rust_test": "lan_dns_rebinding_and_cname_gates_are_independent"
+    },
+    {
+      "name": "lan_block_cname_cloaking_off",
+      "feature": "lan_block_cname_cloaking",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "CNAME cloak check/learning skipped independently",
+      "rust_test": "lan_dns_rebinding_and_cname_gates_are_independent"
+    },
+    {
+      "name": "old_config_missing_fields_defaults",
+      "feature": "serde(default)",
+      "source": "crates/zen-shield-core/src/engine.rs",
+      "expected": "old JSON config without new fields deserializes to schema 3 defaults",
+      "rust_test": "config_defaults_explicit_values_and_threshold_clamp"
+    }
+  ]
+}
