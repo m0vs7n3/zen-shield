@@ -33,7 +33,7 @@ Rust core (`crates/zen-shield-core`) compiled to `wasm32-unknown-unknown`, calle
 
 **LAN/DNS guard limits (read honestly):**
 - It is a WebExtension `webRequest` filter, not a network sandbox.
-- A DNS answer for a host that is not yet cached cannot block the *first* request: the guard waits at most **25 ms** for `browser.dns.resolve()` (single-flight per host), fails open, and blocks later requests once the answer is cached (60 s). Negative entries are cached 60 s. A timeout leaves the host unresolved.
+- A DNS answer for a host that is not yet cached cannot block the *first* request: the guard waits at most **25 ms** for `browser.dns.resolve()` (single-flight per host), fails open, and blocks later requests once the answer is cached (positive answers 5 min / 300 s). Negative entries are cached 60 s. A timeout leaves the host unresolved.
 - CNAME-cloaking detection uses a small built-in suffix list (best effort, not exhaustive).
 - Host cache is in-memory and resets with the background page.
 

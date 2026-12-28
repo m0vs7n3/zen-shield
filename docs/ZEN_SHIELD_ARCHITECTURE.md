@@ -28,7 +28,7 @@ flowchart LR
     W1 -->|non-literal third-party host| DNS{"DNS cache hit?"}
     DNS -->|hit| W2["WASM: resolved IP + CNAME check"]
     DNS -->|miss| R["single-flight browser.dns.resolve, 25 ms cap"]
-    R -->|resolved in time| Cache["cache 60 s (negative 60 s)"] --> W2
+    R -->|resolved in time| Cache["cache 5 min positive (60 s negative)"] --> W2
     R -->|timeout / error| Allow["fail open, not cached as blocked"]
     W2 -->|private IP / known CNAME| Cancel
     W2 -->|ok| Send["onBeforeSendHeaders"]
@@ -41,7 +41,7 @@ Key behaviours:
 
 - **WASM init:** `wasm_bridge.js` fetches the packaged `zen_shield.wasm`, instantiates it, and calls `{"cmd":"init",...}`. Ready requires a response with `ok:true` within 2000 ms. A malformed stored heuristic snapshot is dropped/ignored; if init still fails the engine stays fail-open and the popup offers Retry. No request waits longer than the 2 s init bound.
 - **WASM ABI:** `alloc`/`dealloc` use exact-size boxed slices. The JS bridge validates pointer+length against `memory.buffer.byteLength`, copies to/from linear memory, always frees input and output buffers in `finally`, and catches JSON parse errors. Views are never held across calls because WASM memory can grow.
-- **DNS guard:** private/reserved IP literals are checked synchronously in WASM for every http(s)/ws/wss request, including main-frame navigations when `details.originUrl`/`documentUrl` is a public initiator (an address-bar navigation has no initiator and is allowed). Non-literal hosts use an in-memory cache (`60 s` positive, `60 s` negative, 2048 entries max). On a miss, one shared `browser.dns.resolve(host, ["canonical_name"])` promise per host is raced against a 25 ms timer (timer cleared on completion). On timeout/error the request is allowed; once the answer arrives it is cached and subsequent requests are evaluated (resolved IPs + CNAME suffix list). A cache hit calls the core directly without resolving.
+- **DNS guard:** private/reserved IP literals are checked synchronously in WASM for every http(s)/ws/wss request, including main-frame navigations when `details.originUrl`/`documentUrl` is a public initiator (an address-bar navigation has no initiator and is allowed). Non-literal hosts use an in-memory cache (5 min / 300 s positive, `60 s` negative, 2048 entries max). On a miss, one shared `browser.dns.resolve(host, ["canonical_name"])` promise per host is raced against a 25 ms timer (timer cleared on completion). On timeout/error the request is allowed; once the answer arrives it is cached and subsequent requests are evaluated (resolved IPs + CNAME suffix list). A cache hit calls the core directly without resolving.
 - **Main-frame initiator:** `onBeforeRequest` passes `initiator_url`; core enforces the LAN/DNS guard when the initiator is a public http(s) URL. Direct navigation is allowed.
 - **Heuristic learner:** `heuristic_enabled=false` stops learning/promotion only; existing overrides, cookie-block/block state, strict blocking, and `Set-Cookie` stripping remain. Promotions are reported with `"promoted": true` and persisted by the background page (debounced) to `storage.local`; snapshots carry a 30-day TTL (using `now_ms`) and a 500-domain cap.
 - **Stats:** counters increment only when a real mutation happens (cookie removed, URL changed, Referer trimmed).
