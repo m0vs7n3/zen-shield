@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::etld::{etld_plus_one, extract_host, is_third_party};
 
 /// Known hidden telemetry / fingerprinting CNAME targets blocked cross-site.
+/// Best-effort static list; novel CNAME cloaking targets are still learned by
+/// the heuristic learner when they reveal tracking behavior.
 const BLOCKED_CNAME_SUFFIXES: &[&str] = &[
     "online-metrix.net", // LexisNexis ThreatMetrix
     "omtrdc.net",        // Adobe Analytics
@@ -30,19 +32,26 @@ pub enum LanBlockReason {
     CloakedTrackerCname,
 }
 
-/// Return true if an IPv4 address is loopback, unspecified, private (RFC1918),
-/// link-local, or CGNAT (`100.64.0.0/10`).
+/// Return true if an IPv4 address is special-use / non-public:
+/// `0.0.0.0/8`, `10/8`, `100.64/10` (CGNAT), `127/8`, `169.254/16`,
+/// `172.16/12`, `192.168/16`, `198.18/15`, `224/4`, or `240/4`.
 pub fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
     let oct = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
+    oct[0] == 0
+        || oct[0] == 10
+        || oct[0] == 127
         || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        || (oct[0] == 169 && oct[1] == 254)
+        || (oct[0] == 172 && (oct[1] & 0xf0) == 16)
+        || (oct[0] == 192 && oct[1] == 168)
+        || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+        || (oct[0] & 0xf0) == 224
+        || (oct[0] & 0xf0) == 240
 }
 
 /// Return true if an IPv6 address is loopback (`::1`), unspecified (`::`),
-/// unique local (`fc00::/7`), link-local (`fe80::/10`), or an IPv4-mapped
+/// unique local (`fc00::/7`), link-local (`fe80::/10`), site-local
+/// (`fec0::/10`), multicast (`ff00::/8`), or an IPv4-mapped/compatible
 /// private/loopback IPv4 address (`::ffff:127.0.0.1`, etc.).
 pub fn is_private_or_loopback_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
@@ -55,6 +64,14 @@ pub fn is_private_or_loopback_v6(ip: Ipv6Addr) -> bool {
     }
     // Link-local fe80::/10
     if (seg[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // Deprecated site-local fec0::/10
+    if (seg[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // Multicast ff00::/8
+    if (seg[0] & 0xff00) == 0xff00 {
         return true;
     }
     // IPv4-mapped ::ffff:a.b.c.d
@@ -75,7 +92,11 @@ pub fn is_private_or_loopback_v6(ip: Ipv6Addr) -> bool {
 
 /// Return true if `ip` belongs to a loopback, private, or link-local range.
 pub fn is_private_or_loopback_ip(ip: &str) -> bool {
-    let trimmed = ip.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if let Ok(parsed) = trimmed.parse::<IpAddr>() {
         return match parsed {
             IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
@@ -85,47 +106,67 @@ pub fn is_private_or_loopback_ip(ip: &str) -> bool {
     parse_obfuscated_ipv4(trimmed).is_some_and(is_private_or_loopback_v4)
 }
 
-/// Detect obfuscated integer / hex / octal IPv4 literals (e.g., `2130706433`, `0x7f000001`, `0177.0.0.1`).
+/// Parse one inet_aton part: decimal, `0x`/`0X` hex, or leading-zero octal.
+fn parse_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        if !part.chars().all(|c| ('0'..='7').contains(&c)) {
+            return None;
+        }
+        u32::from_str_radix(part, 8).ok()
+    } else if part.chars().all(|c| c.is_ascii_digit()) {
+        part.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+/// Detect obfuscated inet_aton IPv4 forms with 1-4 dot-separated decimal,
+/// octal, or hex parts (e.g. `2130706433`, `0x7f000001`, `127.1`,
+/// `0177.0.0.1`, `017700000001`).
 fn parse_obfuscated_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         return None;
     }
-    // Single 32-bit integer (decimal or hex)
-    if !host.contains('.') {
-        let val = if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else if host.chars().all(|c| c.is_ascii_digit()) {
-            host.parse::<u32>().ok()?
-        } else {
-            return None;
-        };
-        return Some(Ipv4Addr::from(val));
-    }
-
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    let mut octets = [0u8; 4];
-    for (i, part) in parts.iter().enumerate() {
-        let n = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else if part.len() > 1
-            && part.starts_with('0')
-            && part.chars().all(|c| ('0'..='7').contains(&c))
-        {
-            u32::from_str_radix(part, 8).ok()?
-        } else if part.chars().all(|c| c.is_ascii_digit()) {
-            part.parse::<u32>().ok()?
-        } else {
-            return None;
-        };
-        if n > 255 {
-            return None;
-        }
-        octets[i] = n as u8;
+    let mut vals = Vec::with_capacity(parts.len());
+    for part in parts {
+        vals.push(parse_ipv4_part(part)?);
     }
-    Some(Ipv4Addr::from(octets))
+    let addr = match vals.len() {
+        1 => vals[0],
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0x00ff_ffff {
+                return None;
+            }
+            (vals[0] << 24) | vals[1]
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        4 => {
+            if vals.iter().any(|&v| v > 0xff) {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(addr))
 }
 
 /// Return true if `host` is a literal private/loopback IP, obfuscated IP, or `localhost`.
@@ -217,12 +258,20 @@ mod tests {
             "127.0.0.1",
             "127.42.9.8",
             "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
             "10.0.0.5",
             "172.16.0.1",
             "172.31.255.254",
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
             "localhost",
             "api.localhost",
             "::1",
@@ -230,12 +279,20 @@ mod tests {
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "fec0::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.10",
             "::ffff:10.0.0.2",
             "0x7f000001",
             "2130706433",
+            "127.1",
+            "127.0.1",
             "0177.0.0.1",
+            "0177.1",
+            "0x7f.0.0.1",
+            "0x7f.1",
+            "017700000001",
         ] {
             assert!(is_private_or_loopback_host(h), "expected private: {h}");
         }
@@ -243,7 +300,9 @@ mod tests {
         for pub_h in [
             "example.com",
             "8.8.8.8",
+            "11.0.0.1",
             "172.32.0.1",
+            "198.20.0.1",
             "2606:4700:4700::1111",
         ] {
             assert!(

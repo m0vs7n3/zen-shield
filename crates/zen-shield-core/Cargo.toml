@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Reusable, zero-regex Rust privacy and security engine for zen-shield (URL cleaning, LAN/DNS-rebinding guard, heuristic tracker learner, UA/Referer shield)."
+description = "Reusable, zero-regex Rust privacy and security engine for zen-shield (URL cleaning, LAN/DNS-rebinding guard, heuristic tracker learner, GPC/Referer shield)."
 
 [dependencies]
 serde.workspace = true

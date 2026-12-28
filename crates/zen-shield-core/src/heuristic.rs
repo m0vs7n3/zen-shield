@@ -17,8 +17,11 @@ use crate::etld::{are_same_first_party_set, etld_plus_one};
 pub const DEFAULT_TRACKING_THRESHOLD: usize = 3;
 pub const MIN_ENTROPY_BITS: f64 = 12.0;
 pub const MIN_VALUE_LEN: usize = 8;
-pub const MAX_TRACKER_DOMAINS: usize = 4096;
+pub const MAX_TRACKER_DOMAINS: usize = 500;
 pub const MAX_ETAG_ENTRIES: usize = 2048;
+pub const MAX_FIRST_PARTIES_PER_DOMAIN: usize = 100;
+/// Persisted learner records older than 30 days are dropped on read/export.
+pub const RECORD_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +104,25 @@ pub fn is_high_entropy_id(value: &str) -> bool {
         lower.as_str(),
         "true" | "false" | "enabled" | "disabled" | "accepted" | "rejected" | "essential"
     ) {
+        return false;
+    }
+    // Reject low-diversity values: short purely numeric tokens (dates, timestamps,
+    // counters) and values drawn from at most two distinct characters.
+    if trimmed.len() <= 12 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    for &b in trimmed.as_bytes() {
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+            if distinct > 2 {
+                break;
+            }
+        }
+    }
+    if distinct <= 2 {
         return false;
     }
     shannon_entropy_bits(trimmed) >= MIN_ENTROPY_BITS
@@ -199,6 +221,7 @@ impl HeuristicLearner {
         if key.is_empty() {
             return;
         }
+        self.prune_expired(now_ms);
         let rec = self.domains.entry(key).or_insert_with(|| DomainRecord {
             first_parties: Vec::new(),
             signals: TrackingSignals::default(),
@@ -209,6 +232,17 @@ impl HeuristicLearner {
         rec.user_override = state;
         rec.last_seen_ms = now_ms;
         self.evict_if_full();
+    }
+
+    /// Drop domain records last seen more than 30 days before `now_ms`.
+    pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        if now_ms == 0 {
+            return 0;
+        }
+        let cutoff = now_ms.saturating_sub(RECORD_TTL_MS);
+        let before = self.domains.len();
+        self.domains.retain(|_, rec| rec.last_seen_ms >= cutoff);
+        before - self.domains.len()
     }
 
     pub fn record_tracking_signal(
@@ -227,6 +261,7 @@ impl HeuristicLearner {
         if fp.is_empty() || tp.is_empty() || are_same_first_party_set(&fp, &tp) {
             return None;
         }
+        self.prune_expired(now_ms);
 
         let rec = self.domains.entry(tp).or_insert_with(|| DomainRecord {
             first_parties: Vec::new(),
@@ -243,7 +278,9 @@ impl HeuristicLearner {
         rec.signals.cname_cloaked |= signal.cname_cloaked;
         rec.last_seen_ms = now_ms;
 
-        if !rec.first_parties.contains(&fp) {
+        if !rec.first_parties.contains(&fp)
+            && rec.first_parties.len() < MAX_FIRST_PARTIES_PER_DOMAIN
+        {
             rec.first_parties.push(fp);
         }
 
@@ -281,6 +318,7 @@ impl HeuristicLearner {
         if fp.is_empty() || tp.is_empty() || are_same_first_party_set(&fp, &tp) {
             return None;
         }
+        self.prune_expired(now_ms);
         let norm = normalize_etag(etag_header)?;
         if self.etag_index.len() >= MAX_ETAG_ENTRIES {
             self.etag_index.clear();
@@ -324,34 +362,53 @@ impl HeuristicLearner {
     }
 
     pub fn export_snapshot(&self) -> HeuristicSnapshot {
-        HeuristicSnapshot {
-            domains: self.domains.clone(),
-        }
+        self.export_snapshot_at(0)
+    }
+
+    /// Export a privacy-trimmed snapshot: drops records older than 30 days when
+    /// `now_ms > 0`, caps the domain count, and limits first-party lists.
+    pub fn export_snapshot_at(&self, now_ms: u64) -> HeuristicSnapshot {
+        let mut domains = self.domains.clone();
+        trim_domain_map(&mut domains, now_ms);
+        HeuristicSnapshot { domains }
     }
 
     pub fn import_snapshot(&mut self, snap: HeuristicSnapshot) {
         self.domains = snap.domains;
-        self.evict_if_full();
+        trim_domain_map(&mut self.domains, 0);
+        self.etag_index.clear();
     }
 
     fn evict_if_full(&mut self) {
-        if self.domains.len() <= MAX_TRACKER_DOMAINS {
-            return;
+        trim_domain_map(&mut self.domains, 0);
+    }
+}
+
+fn trim_domain_map(domains: &mut HashMap<String, DomainRecord>, now_ms: u64) {
+    if now_ms > 0 {
+        let cutoff = now_ms.saturating_sub(RECORD_TTL_MS);
+        domains.retain(|_, rec| rec.last_seen_ms >= cutoff);
+    }
+    for rec in domains.values_mut() {
+        if rec.first_parties.len() > MAX_FIRST_PARTIES_PER_DOMAIN {
+            rec.first_parties.truncate(MAX_FIRST_PARTIES_PER_DOMAIN);
         }
-        // Evict oldest records that have neither user overrides nor learned actions first.
-        let mut keys: Vec<(String, bool, u64)> = self
-            .domains
-            .iter()
-            .map(|(k, v)| {
-                let protected = v.user_override.is_some() || v.learned_state != TrackerState::Allow;
-                (k.clone(), protected, v.last_seen_ms)
-            })
-            .collect();
-        keys.sort_by_key(|(_, protected, ts)| (*protected, *ts));
-        let to_remove = self.domains.len().saturating_sub(MAX_TRACKER_DOMAINS);
-        for (k, _, _) in keys.into_iter().take(to_remove) {
-            self.domains.remove(&k);
-        }
+    }
+    if domains.len() <= MAX_TRACKER_DOMAINS {
+        return;
+    }
+    // Evict oldest records that have neither user overrides nor learned actions first.
+    let mut keys: Vec<(String, bool, u64)> = domains
+        .iter()
+        .map(|(k, v)| {
+            let protected = v.user_override.is_some() || v.learned_state != TrackerState::Allow;
+            (k.clone(), protected, v.last_seen_ms)
+        })
+        .collect();
+    keys.sort_by_key(|(_, protected, ts)| (*protected, *ts));
+    let to_remove = domains.len().saturating_sub(MAX_TRACKER_DOMAINS);
+    for (k, _, _) in keys.into_iter().take(to_remove) {
+        domains.remove(&k);
     }
 }
 
@@ -418,6 +475,61 @@ mod tests {
             learner.effective_state("evil-track.net"),
             TrackerState::Allow
         );
+    }
+
+    #[test]
+    fn rejects_low_diversity_numeric_and_repetitive_values() {
+        assert!(!is_high_entropy_id("12345678"));
+        assert!(!is_high_entropy_id("20240115"));
+        assert!(!is_high_entropy_id("1704067200"));
+        assert!(!is_high_entropy_id("000000000000"));
+        assert!(!is_high_entropy_id("abababababab"));
+        assert!(!is_high_entropy_id("xyxyxyxyxyxy"));
+        assert!(is_high_entropy_id("1234567890123"));
+        assert!(is_high_entropy_id("a9f3e7b1-4c2d-4f8a-9b1e-3d5c7f9a0b2c"));
+    }
+
+    #[test]
+    fn expires_old_records_and_caps_snapshot_domains() {
+        let mut learner = HeuristicLearner::new();
+        let sig = TrackingSignals {
+            cookie_entropy: true,
+            ..TrackingSignals::default()
+        };
+        for fp in ["a.example", "b.example", "c.example"] {
+            learner.record_tracking_signal(fp, "old-tracker.net", sig.clone(), false, 1_000);
+        }
+        learner.set_user_override("old-tracker.net", Some(TrackerState::Block), 1_000);
+        assert_eq!(learner.learned_count(), 1);
+
+        let day = 24 * 60 * 60 * 1000u64;
+        let snap_fresh = learner.export_snapshot_at(1_000 + 29 * day);
+        assert_eq!(snap_fresh.domains.len(), 1);
+
+        let snap_expired = learner.export_snapshot_at(1_000 + 31 * day);
+        assert!(snap_expired.domains.is_empty());
+
+        // Snapshot cap: at most 500 domains survive import/export.
+        let mut big = HeuristicSnapshot::default();
+        for i in 0..650u64 {
+            big.domains.insert(
+                format!("tracker{i}.net"),
+                DomainRecord {
+                    first_parties: vec!["site.example".to_string()],
+                    signals: TrackingSignals::default(),
+                    learned_state: TrackerState::Allow,
+                    user_override: None,
+                    last_seen_ms: i,
+                },
+            );
+        }
+        learner.import_snapshot(big);
+        let capped = learner.export_snapshot();
+        assert!(capped.domains.len() <= MAX_TRACKER_DOMAINS);
+        assert_eq!(capped.domains.len(), MAX_TRACKER_DOMAINS);
+        // Newest entries are preferred over oldest.
+        assert!(capped.domains.contains_key("tracker649.net"));
+        assert!(!capped.domains.contains_key("tracker0.net"));
     }
 
     #[test]

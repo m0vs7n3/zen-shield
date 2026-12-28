@@ -1,79 +1,8 @@
-//! Curated User-Agent profiles, `Sec-CH-UA*` cleanup, `Sec-GPC: 1`, and smart
-//! cross-origin `Referer` trimming (upgraded User-Agent Switcher).
+//! `Sec-GPC: 1`, request header mutations, and cross-origin `Referer` trimming.
 
 use serde::{Deserialize, Serialize};
 
-use crate::etld::{extract_host, extract_origin, is_third_party};
-
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct UaProfile {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub user_agent: &'static str,
-    pub platform: &'static str,
-    pub is_chromium: bool,
-}
-
-pub const UA_PROFILES: &[UaProfile] = &[
-    UaProfile {
-        id: "default",
-        label: "Default (Zen / Firefox)",
-        user_agent: "",
-        platform: "",
-        is_chromium: false,
-    },
-    UaProfile {
-        id: "firefox-linux",
-        label: "Firefox (Linux x86_64)",
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
-        platform: "Linux x86_64",
-        is_chromium: false,
-    },
-    UaProfile {
-        id: "firefox-win",
-        label: "Firefox (Windows 10)",
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
-        platform: "Win32",
-        is_chromium: false,
-    },
-    UaProfile {
-        id: "firefox-mac",
-        label: "Firefox (macOS)",
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0",
-        platform: "MacIntel",
-        is_chromium: false,
-    },
-    UaProfile {
-        id: "chrome-linux",
-        label: "Chrome (Linux)",
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-        platform: "Linux x86_64",
-        is_chromium: true,
-    },
-    UaProfile {
-        id: "chrome-win",
-        label: "Chrome (Windows)",
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-        platform: "Win32",
-        is_chromium: true,
-    },
-    UaProfile {
-        id: "safari-mac",
-        label: "Safari (macOS)",
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
-        platform: "MacIntel",
-        is_chromium: false,
-    },
-];
-
-pub fn find_ua_profile(id: &str) -> Option<&'static UaProfile> {
-    if id.is_empty() || id == "default" {
-        return None;
-    }
-    UA_PROFILES
-        .iter()
-        .find(|p| p.id == id && !p.user_agent.is_empty())
-}
+use crate::etld::extract_host;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderMutation {
@@ -81,66 +10,72 @@ pub struct HeaderMutation {
     pub value: Option<String>, // None => strip header
 }
 
-/// Trim a cross-origin `Referer` down to `scheme://host/` while preserving full
-/// same-origin / First-Party-Set `Referer` so CSRF checks continue working.
-pub fn trim_referer_if_cross_origin(referer: &str, target_url: &str) -> Option<String> {
-    let ref_host = extract_host(referer)?;
-    let target_host = extract_host(target_url)?;
-    if !is_third_party(&ref_host, &target_host) {
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "https" {
+        443
+    } else {
+        80
+    }
+}
+
+/// Parse `(scheme, host, port)` with default-port normalization.
+fn origin_parts(url: &str) -> Option<(String, String, u16)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
         return None;
     }
-    let origin = extract_origin(referer)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = extract_host(trimmed)?;
+
+    let port = if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        let after = &host_port[close + 1..];
+        if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else if after.is_empty() {
+            default_port(&scheme)
+        } else {
+            return None;
+        }
+    } else if let Some((_, p)) = host_port.rsplit_once(':') {
+        p.parse::<u16>().ok()?
+    } else {
+        default_port(&scheme)
+    };
+
+    Some((scheme, host, port))
+}
+
+/// Trim a cross-origin `Referer` down to its origin (`scheme://host[:port]/`).
+/// Same-origin requests (including default-port equivalents) stay untouched.
+pub fn trim_referer_if_cross_origin(referer: &str, target_url: &str) -> Option<String> {
+    let (ref_scheme, ref_host, ref_port) = origin_parts(referer)?;
+    let (target_scheme, target_host, target_port) = origin_parts(target_url)?;
+    if ref_scheme == target_scheme && ref_host == target_host && ref_port == target_port {
+        return None;
+    }
+
+    let host_display = if ref_host.contains(':') {
+        format!("[{ref_host}]")
+    } else {
+        ref_host
+    };
+    let mut origin = format!("{ref_scheme}://{host_display}");
+    if ref_port != default_port(&ref_scheme) {
+        origin.push_str(&format!(":{ref_port}"));
+    }
     let trimmed = format!("{origin}/");
     if trimmed == referer {
         None
     } else {
         Some(trimmed)
     }
-}
-
-/// Build `Sec-CH-UA*` mutations matching an overridden `UaProfile` to prevent
-/// header/client-hint mismatch leaks.
-pub fn ua_header_mutations(profile: &UaProfile) -> Vec<HeaderMutation> {
-    let mut muts = vec![
-        HeaderMutation {
-            name: "User-Agent".to_string(),
-            value: Some(profile.user_agent.to_string()),
-        },
-        HeaderMutation {
-            name: "Sec-CH-UA-Mobile".to_string(),
-            value: None,
-        },
-        HeaderMutation {
-            name: "Sec-CH-UA-Platform".to_string(),
-            value: None,
-        },
-        HeaderMutation {
-            name: "Sec-CH-UA".to_string(),
-            value: None,
-        },
-    ];
-    if profile.is_chromium {
-        muts.push(HeaderMutation {
-            name: "Sec-CH-UA".to_string(),
-            value: Some(
-                r#""Chromium";v="138", "Google Chrome";v="138", "Not=A?Brand";v="24""#.to_string(),
-            ),
-        });
-        let plat = if profile.id.contains("win") {
-            r#""Windows""#
-        } else {
-            r#""Linux""#
-        };
-        muts.push(HeaderMutation {
-            name: "Sec-CH-UA-Platform".to_string(),
-            value: Some(plat.to_string()),
-        });
-        muts.push(HeaderMutation {
-            name: "Sec-CH-UA-Mobile".to_string(),
-            value: Some("?0".to_string()),
-        });
-    }
-    muts
 }
 
 #[cfg(test)]
@@ -161,15 +96,49 @@ mod tests {
             trim_referer_if_cross_origin(
                 "https://app.example.com/checkout",
                 "https://api.example.com/submit"
-            ),
-            None
+            )
+            .as_deref(),
+            Some("https://app.example.com/")
         );
         assert_eq!(
             trim_referer_if_cross_origin(
                 "https://github.com/org/repo",
                 "https://raw.githubusercontent.com/org/repo/main/README.md"
+            )
+            .as_deref(),
+            Some("https://github.com/")
+        );
+        assert_eq!(
+            trim_referer_if_cross_origin(
+                "https://app.example.com/a/b?x=1",
+                "https://app.example.com/other"
             ),
             None
+        );
+        assert_eq!(
+            trim_referer_if_cross_origin(
+                "https://app.example.com:443/a",
+                "https://app.example.com/b"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_scheme_and_port_origin_differences() {
+        assert_eq!(
+            trim_referer_if_cross_origin("http://example.com/a", "https://example.com/b")
+                .as_deref(),
+            Some("http://example.com/")
+        );
+        assert_eq!(
+            trim_referer_if_cross_origin("https://example.com:8443/a", "https://example.com/b")
+                .as_deref(),
+            Some("https://example.com:8443/")
+        );
+        assert_eq!(
+            trim_referer_if_cross_origin("https://[::1]:8443/a", "https://[::1]/b").as_deref(),
+            Some("https://[::1]:8443/")
         );
     }
 }

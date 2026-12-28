@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::etld::extract_host;
+use crate::etld::{etld_plus_one, extract_host};
 
 /// Path fragments that indicate auth, SSO, payment, or webhook flows.
 const BYPASS_PATH_FRAGMENTS: &[&str] = &[
@@ -161,20 +161,24 @@ fn try_unwrap_redirect(host: &str, path: &str, query: &str) -> Option<String> {
     let h = host.to_ascii_lowercase();
     let p = path.to_ascii_lowercase();
 
-    let target_keys: &[&str] =
-        if (h.starts_with("www.google.") || h.starts_with("google.")) && p == "/url" {
-            &["q", "url"]
-        } else if (h == "l.facebook.com" || h == "lm.facebook.com" || h == "l.instagram.com")
-            && p == "/l.php"
-        {
-            &["u"]
-        } else if h == "out.reddit.com" || h.ends_with(".safelinks.protection.outlook.com") {
-            &["url"]
-        } else if h == "www.youtube.com" && p == "/redirect" {
-            &["q"]
-        } else {
-            return None;
-        };
+    let google_host = || {
+        let etld = etld_plus_one(&h);
+        etld == "google.com" || etld.starts_with("google.")
+    };
+
+    let target_keys: &[&str] = if google_host() && p == "/url" {
+        &["q", "url"]
+    } else if (h == "l.facebook.com" || h == "lm.facebook.com" || h == "l.instagram.com")
+        && p == "/l.php"
+    {
+        &["u"]
+    } else if h == "out.reddit.com" || host_matches_domain(&h, "safelinks.protection.outlook.com") {
+        &["url"]
+    } else if h == "www.youtube.com" && p == "/redirect" {
+        &["q"]
+    } else {
+        return None;
+    };
 
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
@@ -191,12 +195,32 @@ fn try_unwrap_redirect(host: &str, path: &str, query: &str) -> Option<String> {
     None
 }
 
+/// True when `host` equals `domain` or is a subdomain of it (label boundary).
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let d = domain
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    h == d || h.ends_with(&format!(".{d}"))
+}
+
+/// Match any Amazon country/regional storefront (e.g. `amazon.com`,
+/// `amazon.co.uk`, `smile.amazon.de`) without matching `notamazon.com`.
+fn is_amazon_host(host: &str) -> bool {
+    let etld = etld_plus_one(host);
+    etld == "amazon.com" || etld.starts_with("amazon.")
+}
+
 fn is_tracking_param(host: &str, key_lower: &str) -> bool {
     if key_lower.starts_with("utm_") || UNIVERSAL_TRACKING_PARAMS.contains(&key_lower) {
         return true;
     }
     // Site-specific rules
-    if host.contains("amazon.")
+    if is_amazon_host(host)
         && (matches!(
             key_lower,
             "ref_"
@@ -218,32 +242,32 @@ fn is_tracking_param(host: &str, key_lower: &str) -> bool {
     {
         return true;
     }
-    if (host.ends_with("youtube.com") || host == "youtu.be")
+    if (host_matches_domain(host, "youtube.com") || host_matches_domain(host, "youtu.be"))
         && matches!(key_lower, "si" | "pp" | "feature")
     {
         return true;
     }
-    if (host.ends_with("twitter.com") || host.ends_with("x.com"))
+    if (host_matches_domain(host, "twitter.com") || host_matches_domain(host, "x.com"))
         && matches!(key_lower, "s" | "t" | "ref_src" | "ref_url")
     {
         return true;
     }
-    if host.ends_with("reddit.com")
+    if host_matches_domain(host, "reddit.com")
         && matches!(key_lower, "share_id" | "rdt" | "ref" | "ref_source")
     {
         return true;
     }
-    if host.ends_with("substack.com") && matches!(key_lower, "r" | "triedredirect") {
+    if host_matches_domain(host, "substack.com") && matches!(key_lower, "r" | "triedredirect") {
         return true;
     }
-    if host.ends_with("open.spotify.com") && matches!(key_lower, "si" | "nd") {
+    if host_matches_domain(host, "open.spotify.com") && matches!(key_lower, "si" | "nd") {
         return true;
     }
     false
 }
 
 fn strip_amazon_ref_path(host: &str, path: &str) -> (String, bool) {
-    if !host.contains("amazon.") {
+    if !is_amazon_host(host) {
         return (path.to_string(), false);
     }
     if let Some(idx) = path.find("/ref=") {
@@ -375,6 +399,45 @@ mod tests {
 
         let yt = clean_url("https://youtu.be/dQw4w9WgXcQ?si=secret123&t=42");
         assert_eq!(yt.cleaned_url, "https://youtu.be/dQw4w9WgXcQ?t=42");
+    }
+
+    #[test]
+    fn site_rules_match_exact_or_subdomain_only() {
+        // Netflix / Dropbox use `s` and `t` parameters themselves; the Twitter /
+        // X rule must not match them via a raw `ends_with("x.com")`.
+        let netflix = clean_url("https://www.netflix.com/watch/123?s=track&t=42&keep=1");
+        assert!(!netflix.changed);
+        assert_eq!(
+            netflix.cleaned_url,
+            "https://www.netflix.com/watch/123?s=track&t=42&keep=1"
+        );
+        let dropbox = clean_url("https://www.dropbox.com/s/abc/file?t=123&s=456");
+        assert!(!dropbox.changed);
+        assert_eq!(
+            dropbox.cleaned_url,
+            "https://www.dropbox.com/s/abc/file?t=123&s=456"
+        );
+
+        let amazon = clean_url("https://www.amazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1");
+        assert!(amazon.changed);
+        assert_eq!(amazon.cleaned_url, "https://www.amazon.com/dp/B001?keep=1");
+
+        let notamazon =
+            clean_url("https://notamazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1");
+        assert!(!notamazon.changed);
+        assert_eq!(
+            notamazon.cleaned_url,
+            "https://notamazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1"
+        );
+
+        // Exact / subdomain Twitter & X rules still work.
+        let x = clean_url("https://x.com/user/status/1?s=20&t=abc&keep=1");
+        assert_eq!(x.cleaned_url, "https://x.com/user/status/1?keep=1");
+        let tw = clean_url("https://mobile.twitter.com/user/status/1?s=20&keep=1");
+        assert_eq!(
+            tw.cleaned_url,
+            "https://mobile.twitter.com/user/status/1?keep=1"
+        );
     }
 
     #[test]
