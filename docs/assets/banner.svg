@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">zen-shield &amp; zen-slim</title>
+  <desc id="desc">Banner: local-first privacy and lightweight tab sleeping for Zen Browser.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1322"/>
+      <stop offset="0.55" stop-color="#0d1626"/>
+      <stop offset="1" stop-color="#091120"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#047857"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="accentSoft" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#047857" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#34d399" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="skyAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#34d399" stop-opacity="0.2"/>
+    </linearGradient>
+    <radialGradient id="glowEmerald" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowSky" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <style>
+    .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .title { font-size: 52px; font-weight: 700; fill: #f1f5fb; letter-spacing: -1.2px; }
+    .subtitle { font-size: 19px; font-weight: 400; fill: #a7b4c9; letter-spacing: 0.1px; }
+    .chip { font-size: 13px; font-weight: 600; fill: #dbe6f4; }
+    .chip-dot { fill: #34d399; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .win-label { font-size: 12px; font-weight: 600; fill: #9fb0c8; }
+    .row-text { font-size: 12.5px; font-weight: 500; fill: #cbd7e8; }
+    .row-muted { font-size: 11px; font-weight: 500; fill: #7e90aa; }
+  </style>
+
+  <!-- Background -->
+  <rect width="1200" height="320" rx="24" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="24" fill="url(#grid)"/>
+  <ellipse cx="1040" cy="40" rx="360" ry="220" fill="url(#glowEmerald)"/>
+  <ellipse cx="700" cy="330" rx="300" ry="180" fill="url(#glowSky)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="23" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+
+  <!-- Brand mark -->
+  <g transform="translate(64 62)" filter="url(#softShadow)">
+    <rect width="54" height="54" rx="15" fill="#0f1e30" stroke="#34d399" stroke-opacity="0.45"/>
+    <path d="M27 9 L42 15 V27 C42 36.5 35.4 43.2 27 46 C18.6 43.2 12 36.5 12 27 V15 Z" fill="url(#accentSoft)" stroke="#34d399" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M20.5 27.5 L25 32 L34 22" fill="none" stroke="#eafff6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Copy -->
+  <text x="136" y="92" class="sans title">zen-shield &amp; zen-slim</text>
+  <text x="138" y="132" class="sans subtitle">Local-first privacy &amp; lightweight tab sleeping for Zen Browser</text>
+  <rect x="138" y="154" width="46" height="3" rx="1.5" fill="url(#skyAccent)"/>
+
+  <!-- Feature chips -->
+  <g filter="url(#softShadow)">
+    <rect x="64" y="196" width="152" height="38" rx="19" fill="#101c2e" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="86" cy="215" r="4" class="chip-dot"/>
+    <text x="98" y="219.5" class="sans chip">Rust → WASM</text>
+
+    <rect x="228" y="196" width="226" height="38" rx="19" fill="#101c2e" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="250" cy="215" r="4" fill="#38bdf8"/>
+    <text x="262" y="219.5" class="sans chip">Granular privacy controls</text>
+
+    <rect x="466" y="196" width="162" height="38" rx="19" fill="#101c2e" stroke="#ffffff" stroke-opacity="0.12"/>
+    <circle cx="488" cy="215" r="4" fill="#34d399"/>
+    <text x="500" y="219.5" class="sans chip">Slim by design</text>
+  </g>
+
+  <!-- Tab-sleep motif -->
+  <g filter="url(#shadow)">
+    <rect x="746" y="66" width="392" height="204" rx="20" fill="#101a2b" stroke="#ffffff" stroke-opacity="0.11"/>
+    <circle cx="772" cy="90" r="5" fill="#ef6b6b" fill-opacity="0.8"/>
+    <circle cx="790" cy="90" r="5" fill="#f5b84b" fill-opacity="0.8"/>
+    <circle cx="808" cy="90" r="5" fill="#34d399" fill-opacity="0.9"/>
+    <rect x="860" y="82" width="142" height="16" rx="8" fill="#1c2a40"/>
+    <text x="870" y="94.5" class="sans win-label">Tab manager</text>
+
+    <!-- active tab -->
+    <rect x="766" y="118" width="352" height="38" rx="10" fill="#16233a" stroke="#34d399" stroke-opacity="0.35"/>
+    <rect x="780" y="131" width="12" height="12" rx="3" fill="#34d399"/>
+    <text x="802" y="142" class="sans row-text">Active tab</text>
+    <rect x="1012" y="132" width="90" height="10" rx="5" fill="#34d399" fill-opacity="0.7"/>
+
+    <!-- sleeping tab 1 -->
+    <rect x="766" y="164" width="352" height="38" rx="10" fill="#131e31" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="780" y="177" width="12" height="12" rx="3" fill="#2d3e59"/>
+    <text x="802" y="188" class="sans row-text">Sleeping tab</text>
+    <rect x="1042" y="178" width="60" height="10" rx="5" fill="#38bdf8" fill-opacity="0.55"/>
+    <text x="1112" y="189" class="sans mono row-muted">z</text>
+
+    <!-- sleeping tab 2 -->
+    <rect x="766" y="210" width="352" height="38" rx="10" fill="#131e31" stroke="#ffffff" stroke-opacity="0.07"/>
+    <rect x="780" y="223" width="12" height="12" rx="3" fill="#2d3e59"/>
+    <text x="802" y="234" class="sans row-text">Sleeping tab</text>
+    <rect x="1072" y="224" width="30" height="10" rx="5" fill="#38bdf8" fill-opacity="0.4"/>
+    <text x="1112" y="235" class="sans mono row-muted">z</text>
+
+    <!-- floating shield badge -->
+    <g transform="translate(730 80)" filter="url(#softShadow)">
+      <circle cx="26" cy="26" r="26" fill="#0c1a2a" stroke="#34d399" stroke-opacity="0.55"/>
+      <path d="M26 12 L38 17 V26 C38 33.6 32.8 39.1 26 41.4 C19.2 39.1 14 33.6 14 26 V17 Z" fill="url(#accentSoft)" stroke="#34d399" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M20.5 26.5 L24.3 30.2 L31.8 21.8" fill="none" stroke="#eafff6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <!-- sleeping moon accent -->
+    <g transform="translate(1094 36)" filter="url(#softShadow)">
+      <circle cx="22" cy="22" r="22" fill="#101a2b" stroke="#38bdf8" stroke-opacity="0.4"/>
+      <path d="M28 11.5 A12 12 0 1 0 32.5 28 A10 10 0 0 1 28 11.5 Z" fill="#7dd3fc" fill-opacity="0.85"/>
+    </g>
+  </g>
+</svg>
