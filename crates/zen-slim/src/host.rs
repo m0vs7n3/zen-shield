@@ -3,43 +3,16 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use crate::policy::{evaluate, PolicyConfig, PolicyDecision, TabSnapshot};
-use crate::proc_mem::{read_own_zen_tree, MemorySnapshot};
+use crate::proc_mem::read_own_zen_tree;
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum HostRequest {
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostCommand {
     Ping,
-    Stats,
-    Minimized {
-        #[serde(default)]
-        elapsed_ms: u64,
-        #[serde(default)]
-        dropped_preload: bool,
-        now_ms: Option<u64>,
-    },
-    Evaluate {
-        tabs: Vec<TabSnapshot>,
-        #[serde(default)]
-        config: PolicyConfig,
-        now_ms: Option<u64>,
-    },
-}
-
-#[derive(Debug, Serialize)]
-struct HostResponse {
-    ok: bool,
-    cmd: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    memory: Option<MemorySnapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    decision: Option<PolicyDecision>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    Memory,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -69,7 +42,13 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 16 * 1024 * 1024 {
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native message frame is empty",
+        ));
+    }
+    if len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "native message frame exceeds 16 MiB limit",
@@ -80,7 +59,7 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-fn write_frame(writer: &mut impl Write, payload: &HostResponse) -> io::Result<()> {
+fn write_frame(writer: &mut impl Write, payload: &Value) -> io::Result<()> {
     let data =
         serde_json::to_vec(payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let len = (data.len() as u32).to_le_bytes();
@@ -89,140 +68,62 @@ fn write_frame(writer: &mut impl Write, payload: &HostResponse) -> io::Result<()
     writer.flush()
 }
 
-fn handle_request(
-    bytes: &[u8],
-    log_path: Option<&Path>,
-    last_minimize_ms: &mut u64,
-) -> HostResponse {
-    let req: HostRequest = match serde_json::from_slice(bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            log_line(log_path, &format!("decode error: {e}"));
-            return HostResponse {
-                ok: false,
-                cmd: "error".to_string(),
-                version: None,
-                memory: None,
-                decision: None,
-                error: Some(e.to_string()),
-            };
+/// Strictly parse a host request: a JSON object with exactly `{"cmd":"ping"}`
+/// or `{"cmd":"memory"}`. No tab data, URLs, titles, or free-form fields are
+/// accepted or logged.
+fn parse_request(bytes: &[u8]) -> Result<HostCommand, &'static str> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON request")?;
+    let obj = value.as_object().ok_or("request must be a JSON object")?;
+    if obj.len() != 1 {
+        return Err("unexpected request fields");
+    }
+    match obj.get("cmd").and_then(Value::as_str) {
+        Some("ping") => Ok(HostCommand::Ping),
+        Some("memory") => Ok(HostCommand::Memory),
+        Some(_) => Err("unknown command"),
+        None => Err("missing or invalid cmd"),
+    }
+}
+
+fn error_response(message: &str) -> Value {
+    json!({ "ok": false, "error": message })
+}
+
+fn handle_request(bytes: &[u8], log_path: Option<&Path>) -> Value {
+    let cmd = match parse_request(bytes) {
+        Ok(c) => c,
+        Err(reason) => {
+            log_line(log_path, &format!("rejected request: {reason}"));
+            return error_response(reason);
         }
     };
 
-    match req {
-        HostRequest::Ping => {
-            log_line(log_path, "ping");
-            HostResponse {
-                ok: true,
-                cmd: "ping".to_string(),
-                version: Some(env!("CARGO_PKG_VERSION")),
-                memory: Some(read_own_zen_tree().snapshot),
-                decision: None,
-                error: None,
-            }
+    match cmd {
+        HostCommand::Ping => {
+            log_line(log_path, "ping -> pong");
+            json!({ "ok": true, "pong": true })
         }
-        HostRequest::Stats => {
+        HostCommand::Memory => {
+            if !cfg!(target_os = "linux") {
+                log_line(log_path, "memory unavailable: unsupported platform");
+                return error_response("zen-slim native host requires Linux (/proc)");
+            }
             let snap = read_own_zen_tree().snapshot;
             log_line(
                 log_path,
                 &format!(
-                    "stats pss={:.1}MiB uss={:.1}MiB procs={}",
-                    snap.zen_pss_mib, snap.zen_uss_mib, snap.zen_procs
+                    "memory pss={:.1}MiB avail={:.0}MiB total={:.0}MiB procs={}",
+                    snap.zen_pss_mib, snap.sys_avail_mib, snap.sys_total_mib, snap.zen_procs
                 ),
             );
-            HostResponse {
-                ok: true,
-                cmd: "stats".to_string(),
-                version: Some(env!("CARGO_PKG_VERSION")),
-                memory: Some(snap),
-                decision: None,
-                error: None,
-            }
-        }
-        HostRequest::Minimized {
-            elapsed_ms,
-            dropped_preload,
-            now_ms,
-        } => {
-            let ts = now_ms.unwrap_or_else(now_epoch_ms);
-            *last_minimize_ms = ts;
-            let snap = read_own_zen_tree().snapshot;
-            log_line(
-                log_path,
-                &format!(
-                    "minimized elapsed={}ms dropped_preload={} pss={:.1}MiB uss={:.1}MiB procs={}",
-                    elapsed_ms, dropped_preload, snap.zen_pss_mib, snap.zen_uss_mib, snap.zen_procs
-                ),
-            );
-            HostResponse {
-                ok: true,
-                cmd: "minimized".to_string(),
-                version: Some(env!("CARGO_PKG_VERSION")),
-                memory: Some(snap),
-                decision: None,
-                error: None,
-            }
-        }
-        HostRequest::Evaluate {
-            tabs,
-            config,
-            now_ms,
-        } => {
-            let report = read_own_zen_tree();
-            let snap = report.snapshot;
-            let ts = now_ms.unwrap_or_else(now_epoch_ms);
-            let decision = evaluate(
-                &tabs,
-                &config,
-                &snap,
-                &report.pid_pss_kib,
-                ts,
-                *last_minimize_ms,
-            );
-            if decision.should_minimize {
-                *last_minimize_ms = ts;
-            }
-            let top_str = decision
-                .top_tabs
-                .iter()
-                .take(3)
-                .map(|t| format!("#{}:{:.0}M", t.id, t.pss_mib))
-                .collect::<Vec<_>>()
-                .join(",");
-            let extra = if decision.eligible_count == 0 && !tabs.is_empty() {
-                let n_active = tabs.iter().filter(|t| t.active).count();
-                let n_pinned = tabs.iter().filter(|t| t.pinned).count();
-                let n_audible = tabs.iter().filter(|t| t.audible).count();
-                let n_disc = tabs.iter().filter(|t| t.discarded).count();
-                let sample = tabs.first().map(|t| t.url.as_str()).unwrap_or("");
-                format!(
-                    " [active={n_active} pinned={n_pinned} audible={n_audible} disc={n_disc} sample_url={sample:?}]"
-                )
-            } else {
-                String::new()
-            };
-            log_line(
-                log_path,
-                &format!(
-                    "evaluate tabs={} eligible={} discard={:?} minimize={} reason={} pss={:.1}MiB procs={} top=[{}]{extra}",
-                    tabs.len(),
-                    decision.eligible_count,
-                    decision.discard_tab_ids,
-                    decision.should_minimize,
-                    decision.reason,
-                    snap.zen_pss_mib,
-                    snap.zen_procs,
-                    top_str
-                ),
-            );
-            HostResponse {
-                ok: true,
-                cmd: "evaluate".to_string(),
-                version: Some(env!("CARGO_PKG_VERSION")),
-                memory: Some(snap),
-                decision: Some(decision),
-                error: None,
-            }
+            json!({
+                "ok": true,
+                "browser_pss_mib": snap.zen_pss_mib,
+                "avail_mib": snap.sys_avail_mib,
+                "total_mib": snap.sys_total_mib,
+                "pressure_some_avg10": snap.psi_some_avg10,
+                "processes": snap.zen_procs,
+            })
         }
     }
 }
@@ -232,11 +133,10 @@ pub fn run_native_host(log_path: Option<&Path>) -> Result<(), String> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mut last_minimize_ms = 0u64;
     log_line(log_path, "host started");
 
     while let Some(frame) = read_frame(&mut reader).map_err(|e| e.to_string())? {
-        let resp = handle_request(&frame, log_path, &mut last_minimize_ms);
+        let resp = handle_request(&frame, log_path);
         write_frame(&mut writer, &resp).map_err(|e| e.to_string())?;
     }
 
@@ -249,21 +149,104 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    #[test]
-    fn frame_roundtrip_and_ping() {
-        let req = br#"{"cmd":"ping"}"#;
+    fn frame(payload: &[u8]) -> Vec<u8> {
         let mut wire = Vec::new();
-        wire.extend_from_slice(&(req.len() as u32).to_le_bytes());
-        wire.extend_from_slice(req);
+        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(payload);
+        wire
+    }
 
+    #[test]
+    fn frame_roundtrip_and_ping_matches_contract() {
+        let req = br#"{"cmd":"ping"}"#;
+        let wire = frame(req);
         let mut cursor = Cursor::new(wire);
         let decoded = read_frame(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, req);
 
-        let mut last_min = 0u64;
-        let resp = handle_request(&decoded, None, &mut last_min);
-        assert!(resp.ok);
-        assert_eq!(resp.cmd, "ping");
+        let resp = handle_request(&decoded, None);
+        assert_eq!(resp, json!({ "ok": true, "pong": true }));
         assert!(read_frame(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_response_has_contract_fields_only() {
+        let resp = handle_request(br#"{"cmd":"memory"}"#, None);
+        assert_eq!(resp.get("ok").and_then(Value::as_bool), Some(true));
+        let obj = resp.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "avail_mib",
+                "browser_pss_mib",
+                "ok",
+                "pressure_some_avg10",
+                "processes",
+                "total_mib"
+            ]
+        );
+        assert!(obj.get("url").is_none());
+        assert!(obj.get("title").is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_and_unknown_requests() {
+        for bad in [
+            &b"not json"[..],
+            br#"[]"#,
+            br#"{}"#,
+            br#"{"cmd":"stats"}"#,
+            br#"{"cmd":"evaluate","tabs":[]}"#,
+            br#"{"cmd":"ping","url":"https://example.com/secret"}"#,
+            br#"{"cmd":"ping","title":"secret title"}"#,
+        ] {
+            let resp = handle_request(bad, None);
+            assert_eq!(
+                resp.get("ok").and_then(Value::as_bool),
+                Some(false),
+                "{bad:?}"
+            );
+            assert!(resp.get("pong").is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_frames() {
+        assert!(read_frame(&mut Cursor::new(Vec::new())).unwrap().is_none());
+
+        let mut empty_wire = Vec::new();
+        empty_wire.extend_from_slice(&0u32.to_le_bytes());
+        let err = read_frame(&mut Cursor::new(empty_wire)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
+        let err = read_frame(&mut Cursor::new(huge)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn host_log_never_records_urls_or_titles() {
+        let dir = std::env::temp_dir().join(format!(
+            "zen-slim-host-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let log_path = dir.join("host.log");
+        let _ = handle_request(br#"{"cmd":"ping"}"#, Some(&log_path));
+        let _ = handle_request(br#"{"cmd":"memory"}"#, Some(&log_path));
+        let _ = handle_request(
+            br#"{"cmd":"evaluate","url":"https://private.example/secret","title":"Private Title"}"#,
+            Some(&log_path),
+        );
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(log.contains("ping -> pong"));
+        assert!(!log.contains("http"));
+        assert!(!log.contains("secret"));
+        assert!(!log.contains("title"));
+        assert!(!log.contains("Private"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

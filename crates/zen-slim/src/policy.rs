@@ -45,6 +45,8 @@ pub struct PolicyConfig {
     pub pss_ceiling_mib: f64,
     pub min_avail_ram_mib: f64,
     pub protect_pinned: bool,
+    #[serde(default = "default_true")]
+    pub protect_audible: bool,
     #[serde(default)]
     pub allowlist_hosts: Vec<String>,
     #[serde(default = "default_max_per_tick")]
@@ -57,6 +59,10 @@ pub struct PolicyConfig {
 
 fn default_max_per_tick() -> usize {
     4
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_soft_minimize_mib() -> f64 {
@@ -75,6 +81,7 @@ impl Default for PolicyConfig {
             pss_ceiling_mib: 1200.0,
             min_avail_ram_mib: 2048.0,
             protect_pinned: true,
+            protect_audible: true,
             allowlist_hosts: Vec::new(),
             max_pressure_discards_per_tick: 4,
             soft_minimize_mib: default_soft_minimize_mib(),
@@ -86,8 +93,6 @@ impl Default for PolicyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabMemorySummary {
     pub id: i64,
-    pub title: String,
-    pub url: String,
     pub pss_mib: f64,
     pub hidden: bool,
     pub active: bool,
@@ -104,14 +109,9 @@ pub struct PolicyDecision {
     pub top_tabs: Vec<TabMemorySummary>,
 }
 
-fn is_internal_url(url: &str) -> bool {
+fn is_http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.is_empty()
-        || lower.starts_with("about:")
-        || lower.starts_with("moz-extension:")
-        || lower.starts_with("chrome:")
-        || lower.starts_with("view-source:")
-        || lower.starts_with("devtools:")
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 fn host_of(url: &str) -> Option<&str> {
@@ -136,7 +136,10 @@ fn is_allowlisted(url: &str, allowlist: &[String]) -> bool {
 }
 
 fn is_eligible(tab: &TabSnapshot, cfg: &PolicyConfig) -> bool {
-    if tab.active || tab.audible || tab.discarded {
+    if tab.active || tab.discarded {
+        return false;
+    }
+    if cfg.protect_audible && tab.audible {
         return false;
     }
     // Zero-sacrifice native Zen & Gecko guards
@@ -152,7 +155,7 @@ fn is_eligible(tab: &TabSnapshot, cfg: &PolicyConfig) -> bool {
     if cfg.protect_pinned && (tab.pinned || tab.is_essential) {
         return false;
     }
-    if is_internal_url(&tab.url) {
+    if !is_http_url(&tab.url) {
         return false;
     }
     if is_allowlisted(&tab.url, &cfg.allowlist_hosts) {
@@ -217,8 +220,6 @@ pub fn evaluate(
         .filter(|t| !t.discarded)
         .map(|t| TabMemorySummary {
             id: t.id,
-            title: t.title.clone(),
-            url: t.url.clone(),
             pss_mib: *tab_pss.get(&t.id).unwrap_or(&0.0),
             hidden: t.hidden,
             active: t.active,
@@ -238,22 +239,8 @@ pub fn evaluate(
     let mut discard_ids: Vec<i64> = Vec::new();
     let mut reasons: Vec<String> = Vec::new();
 
-    for tab in &eligible {
-        let idle_secs = now_ms.saturating_sub(tab.last_accessed_ms) / 1000;
-        let threshold = if tab.hidden {
-            cfg.hidden_ws_idle_secs
-        } else {
-            cfg.active_ws_idle_secs
-        };
-        if idle_secs >= threshold {
-            discard_ids.push(tab.id);
-        }
-    }
-
-    if !discard_ids.is_empty() {
-        reasons.push(format!("idle-timeout({})", discard_ids.len()));
-    }
-
+    // Idle-based discards belong to the baseline WebExtension (opt-in, default off).
+    // The privileged supervisor path may only discard under real memory pressure.
     let pss_over = cfg.pss_ceiling_mib > 0.0 && mem.zen_pss_mib > cfg.pss_ceiling_mib;
     let ram_low = mem.sys_total_mib > 0.0
         && cfg.min_avail_ram_mib > 0.0
@@ -289,14 +276,11 @@ pub fn evaluate(
         } else {
             f64::INFINITY
         };
-        let mut already_freed = discard_ids
-            .iter()
-            .map(|id| tab_pss.get(id).copied().unwrap_or(0.0))
-            .sum::<f64>();
-
+        let mut already_freed = 0.0f64;
+        let per_tick_cap = cfg.max_pressure_discards_per_tick;
         let mut pressure_added = 0usize;
         for tab in eligible {
-            if pressure_added >= cfg.max_pressure_discards_per_tick {
+            if pressure_added >= per_tick_cap {
                 break;
             }
             if pss_over && has_pss_data && already_freed >= target_excess {
@@ -401,14 +385,91 @@ mod tests {
     }
 
     #[test]
-    fn hidden_workspace_discards_sooner_than_active_workspace() {
+    fn idle_tabs_are_not_discarded_when_ram_is_healthy() {
         let now = 1_000_000;
-        let cfg = PolicyConfig::default();
-        let tabs = vec![mk_tab(1, true, 150, now), mk_tab(2, false, 150, now)];
+        let cfg = PolicyConfig {
+            soft_minimize_mib: 900.0,
+            ..PolicyConfig::default()
+        };
+        let tabs = vec![mk_tab(1, true, 9999, now), mk_tab(2, false, 9999, now)];
         let d = evaluate(&tabs, &cfg, &mk_mem(600.0, 6000.0), &HashMap::new(), now, 0);
-        assert_eq!(d.discard_tab_ids, vec![1]);
+        assert!(d.discard_tab_ids.is_empty());
         assert!(!d.under_pressure);
-        assert!(d.should_minimize);
+        assert!(!d.should_minimize);
+        assert_eq!(d.eligible_count, 2);
+    }
+
+    #[test]
+    fn per_tick_discard_cap_is_enforced() {
+        let now = 1_000_000;
+        let cfg = PolicyConfig {
+            max_pressure_discards_per_tick: 2,
+            ..PolicyConfig::default()
+        };
+        let tabs: Vec<TabSnapshot> = (1..=10).map(|id| mk_tab(id, true, 100, now)).collect();
+        let d = evaluate(
+            &tabs,
+            &cfg,
+            &mk_mem(2000.0, 1000.0),
+            &HashMap::new(),
+            now,
+            0,
+        );
+        assert!(d.under_pressure);
+        assert_eq!(d.discard_tab_ids.len(), 2);
+        assert_eq!(d.eligible_count, 10);
+    }
+
+    #[test]
+    fn audible_protection_is_configurable() {
+        let now = 1_000_000;
+        let mut audible = mk_tab(1, true, 100, now);
+        audible.audible = true;
+        let mem = mk_mem(2000.0, 1000.0);
+
+        let protected = PolicyConfig::default();
+        let d = evaluate(
+            &[audible.clone()],
+            &protected,
+            &mem,
+            &HashMap::new(),
+            now,
+            0,
+        );
+        assert!(d.discard_tab_ids.is_empty());
+
+        let cfg = PolicyConfig {
+            protect_audible: false,
+            ..PolicyConfig::default()
+        };
+        let d = evaluate(&[audible], &cfg, &mem, &HashMap::new(), now, 0);
+        assert_eq!(d.discard_tab_ids, vec![1]);
+    }
+
+    #[test]
+    fn allowlist_is_suffix_aware_and_not_raw_suffix() {
+        let now = 1_000_000;
+        let cfg = PolicyConfig {
+            allowlist_hosts: vec!["example.com".to_string()],
+            ..PolicyConfig::default()
+        };
+        let mut allowed = mk_tab(1, true, 100, now);
+        allowed.url = "https://sub.example.com/page".to_string();
+        let mut lookalike = mk_tab(2, true, 100, now);
+        lookalike.url = "https://notexample.com/page".to_string();
+        let mut non_http = mk_tab(3, true, 100, now);
+        non_http.url = "file:///tmp/secret".to_string();
+
+        let d = evaluate(
+            &[allowed, lookalike, non_http],
+            &cfg,
+            &mk_mem(2000.0, 1000.0),
+            &HashMap::new(),
+            now,
+            0,
+        );
+        assert_eq!(d.discard_tab_ids, vec![2]);
+        assert_eq!(d.eligible_count, 1);
     }
 
     #[test]

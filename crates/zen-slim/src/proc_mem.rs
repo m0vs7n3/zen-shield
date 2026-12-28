@@ -20,6 +20,7 @@ pub struct MemorySnapshot {
 pub struct ZenTreeReport {
     pub snapshot: MemorySnapshot,
     pub by_role: Vec<(String, usize, u64, u64, u64)>,
+    #[allow(dead_code)]
     pub pid_pss_kib: HashMap<u32, u64>,
 }
 
@@ -98,10 +99,46 @@ fn parse_psi_some_avg10(content: &str) -> Option<f64> {
     None
 }
 
+const BROWSER_EXECUTABLES: &[&str] = &[
+    "zen-bin",
+    "zen",
+    "zen-browser",
+    "zen-browser-bin",
+    "firefox",
+    "firefox-bin",
+    "firefox-esr",
+];
+
+/// True when `comm`/`cmdline` describe a Zen/Firefox browser parent process
+/// (never a `-contentproc` child and never the zen-slim host itself).
+fn is_browser_root(comm: &str, cmdline: &str) -> bool {
+    if cmdline.contains("-contentproc") {
+        return false;
+    }
+    let comm = comm.trim();
+    if BROWSER_EXECUTABLES.contains(&comm) {
+        return true;
+    }
+    let exe = cmdline.split_whitespace().next().unwrap_or("");
+    if exe.is_empty() {
+        return false;
+    }
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    if BROWSER_EXECUTABLES.contains(&base) {
+        return true;
+    }
+    // Flatpak/snap/nix style paths such as /app/lib/firefox/firefox or
+    // /opt/zen-browser/zen where comm may be truncated.
+    (exe.contains("/zen-browser") || exe.contains("/firefox"))
+        && (base.contains("zen") || base.contains("firefox"))
+}
+
+fn is_linux() -> bool {
+    cfg!(target_os = "linux")
+}
+
 fn classify_role(comm: &str, cmdline: &str) -> String {
-    if (comm.contains("zen-bin") || cmdline.contains("/zen-bin"))
-        && !cmdline.contains("-contentproc")
-    {
+    if is_browser_root(comm, cmdline) {
         return "parent".to_string();
     }
     if comm.contains("zen-slim") || cmdline.contains("zen-slim-host") {
@@ -144,6 +181,18 @@ fn classify_role(comm: &str, cmdline: &str) -> String {
 }
 
 pub fn read_system_memory() -> MemorySnapshot {
+    if !is_linux() {
+        return MemorySnapshot {
+            zen_pss_mib: 0.0,
+            zen_uss_mib: 0.0,
+            zen_rss_mib: 0.0,
+            zen_procs: 0,
+            sys_total_mib: 0.0,
+            sys_avail_mib: 0.0,
+            swap_free_mib: 0.0,
+            psi_some_avg10: None,
+        };
+    }
     let meminfo = fs::read_to_string("/proc/meminfo")
         .map(|s| parse_meminfo(&s))
         .unwrap_or(MemInfoKb {
@@ -176,6 +225,13 @@ pub fn read_own_zen_tree() -> ZenTreeReport {
 }
 
 fn read_zen_tree_impl(root_override: Option<u32>, prefer_ancestor: bool) -> ZenTreeReport {
+    if !is_linux() {
+        return ZenTreeReport {
+            snapshot: read_system_memory(),
+            by_role: Vec::new(),
+            pid_pss_kib: HashMap::new(),
+        };
+    }
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut ppid_map: HashMap<u32, u32> = HashMap::new();
     let mut comm_map: HashMap<u32, String> = HashMap::new();
@@ -221,15 +277,18 @@ fn read_zen_tree_impl(root_override: Option<u32>, prefer_ancestor: bool) -> ZenT
             .iter()
             .filter(|(pid, comm)| {
                 let cmd = cmdline_map.get(*pid).map(String::as_str).unwrap_or("");
-                let is_zen_parent = (comm.as_str() == "zen-bin"
-                    || cmd.contains("/zen-browser-bin/zen-bin"))
-                    && !cmd.contains("-contentproc");
-                // Avoid double-rooting if parent is also zen-bin
-                let parent_is_zen = ppid_map
+                if !is_browser_root(comm, cmd) {
+                    return false;
+                }
+                // Avoid double-rooting if the parent is also a browser parent process.
+                !ppid_map
                     .get(*pid)
-                    .and_then(|p| comm_map.get(p))
-                    .is_some_and(|c| c == "zen-bin");
-                is_zen_parent && !parent_is_zen
+                    .map(|p| {
+                        let pcomm = comm_map.get(p).map(String::as_str).unwrap_or("");
+                        let pcmd = cmdline_map.get(p).map(String::as_str).unwrap_or("");
+                        is_browser_root(pcomm, pcmd)
+                    })
+                    .unwrap_or(false)
             })
             .map(|(pid, _)| *pid)
             .collect()
@@ -328,9 +387,7 @@ fn find_ancestor_zen_parent(
         }
         let comm = comm_map.get(&ppid).map(String::as_str).unwrap_or("");
         let cmd = cmdline_map.get(&ppid).map(String::as_str).unwrap_or("");
-        if (comm == "zen-bin" || cmd.contains("/zen-browser-bin/zen-bin"))
-            && !cmd.contains("-contentproc")
-        {
+        if is_browser_root(comm, cmd) {
             return Some(ppid);
         }
         cur = ppid;
@@ -377,5 +434,57 @@ SwapFree:        4800000 kB
     fn parses_psi_some() {
         let sample = "some avg10=1.25 avg60=0.50 avg300=0.10 total=12345\nfull avg10=0.00\n";
         assert_eq!(parse_psi_some_avg10(sample), Some(1.25));
+    }
+
+    #[test]
+    fn detects_zen_and_firefox_parent_processes() {
+        // Zen and Firefox executable names / paths are recognized.
+        assert!(is_browser_root("zen-bin", "/opt/zen-browser-bin/zen-bin"));
+        assert!(is_browser_root("zen-browser", "/usr/bin/zen-browser"));
+        assert!(is_browser_root(
+            "firefox",
+            "/usr/lib/firefox/firefox --new-window"
+        ));
+        assert!(is_browser_root(
+            "firefox-bin",
+            "/opt/firefox-bin/firefox-bin"
+        ));
+        assert!(is_browser_root("zen", "/app/lib/zen-browser/zen"));
+
+        // Never treat content processes or zen-slim itself as the browser root.
+        assert!(!is_browser_root(
+            "zen-bin",
+            "/opt/zen-browser-bin/zen-bin -contentproc -childID 3"
+        ));
+        assert!(!is_browser_root(
+            "zen-slim",
+            "/home/u/.local/libexec/zen-slim-host"
+        ));
+        assert!(!is_browser_root("zen-slim", "/usr/bin/zen-slim host"));
+        assert!(!is_browser_root(
+            "Web Content",
+            "/usr/lib/firefox/firefox -contentproc"
+        ));
+        assert!(!is_browser_root("bash", "/bin/bash"));
+    }
+
+    #[test]
+    fn classifies_broadened_parent_and_children() {
+        assert_eq!(
+            classify_role("firefox", "/usr/lib/firefox/firefox"),
+            "parent"
+        );
+        assert_eq!(
+            classify_role("zen-browser", "/usr/bin/zen-browser"),
+            "parent"
+        );
+        assert_eq!(
+            classify_role("zen-bin", "/opt/zen-browser-bin/zen-bin -contentproc tab"),
+            "Web Content"
+        );
+        assert_eq!(
+            classify_role("zen-slim", "/home/u/.local/libexec/zen-slim-host"),
+            "zen-slim-host"
+        );
     }
 }

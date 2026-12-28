@@ -182,7 +182,9 @@ pub fn strip_managed_block(existing: &str) -> String {
     };
     let rest = &existing[start..];
     let Some(end_rel) = rest.find(BLOCK_END) else {
-        return existing[..start].to_string();
+        // Malformed/unterminated managed block: leave the file intact rather
+        // than truncating user prefs that happen to follow the marker.
+        return existing.to_string();
     };
     let end = start + end_rel + BLOCK_END.len();
     let after = existing[end..].trim_start_matches(['\r', '\n']);
@@ -221,5 +223,22 @@ mod tests {
 
         let restored = strip_managed_block(&merged_again);
         assert_eq!(restored, orig);
+    }
+
+    #[test]
+    fn malformed_unterminated_block_is_left_intact() {
+        let malformed = format!(
+            "user_pref(\"custom.before\", 1);\n{BLOCK_START}\nuser_pref(\"custom.inside\", 2);\nuser_pref(\"custom.after\", 3);\n"
+        );
+        assert_eq!(strip_managed_block(&malformed), malformed);
+        // Merging still preserves the malformed text verbatim above the new block.
+        let merged = merge_user_js(&malformed, "// new\n");
+        assert!(merged.starts_with(&malformed));
+    }
+
+    #[test]
+    fn end_marker_without_start_is_untouched() {
+        let stray = format!("user_pref(\"custom.pref\", 1);\n{BLOCK_END}\n");
+        assert_eq!(strip_managed_block(&stray), stray);
     }
 }

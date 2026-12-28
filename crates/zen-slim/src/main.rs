@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod host;
+#[allow(dead_code)]
 mod policy;
 mod presets;
 mod proc_mem;
@@ -18,7 +19,7 @@ fn print_usage() {
          \n\
          Usage:\n\
            zen-slim apply [--profile PATH] [--preset balanced|aggressive] [--with-extension] [--with-shield] [--xpi PATH] [--shield-xpi PATH] [--host-manifest-dir PATH] [--dry-run]\n\
-           zen-slim revert [--profile PATH]\n\
+           zen-slim revert [--profile PATH] [--host-manifest-dir PATH]\n\
            zen-slim audit [--profile PATH]\n\
            zen-slim top [--watch SECS]\n\
            zen-slim host [--log PATH]\n"
@@ -84,10 +85,18 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
 
 fn cmd_revert(args: &[String]) -> Result<(), String> {
     let mut profile_path: Option<PathBuf> = None;
+    let mut host_manifest_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--profile" => profile_path = Some(PathBuf::from(next_val(args, &mut i, "--profile")?)),
+            "--host-manifest-dir" => {
+                host_manifest_dir = Some(PathBuf::from(next_val(
+                    args,
+                    &mut i,
+                    "--host-manifest-dir",
+                )?))
+            }
             other => return Err(format!("unknown revert option: {other}")),
         }
         i += 1;
@@ -96,7 +105,8 @@ fn cmd_revert(args: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => profile::default_profile_dir()?,
     };
-    profile::revert_preset(&profile)
+    let home = profile::home_dir()?;
+    profile::revert_preset_at(&profile, &home, host_manifest_dir.as_deref())
 }
 
 fn cmd_audit(args: &[String]) -> Result<(), String> {
@@ -117,6 +127,10 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
 }
 
 fn print_top_once() {
+    if !cfg!(target_os = "linux") {
+        println!("zen-slim memory inspection is only supported on Linux (/proc).");
+        return;
+    }
     let report = proc_mem::read_zen_tree(None);
     let snap = &report.snapshot;
     if snap.zen_procs == 0 {

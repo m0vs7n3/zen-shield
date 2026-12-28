@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::presets::{merge_user_js, render_managed_block, strip_managed_block, Preset};
 
 pub const EXT_ID: &str = "zen-slim@neonbrowser.org";
+pub const POWER_EXT_ID: &str = "zen-slim-power@neonbrowser.org";
 pub const SHIELD_EXT_ID: &str = "zen-shield@neonbrowser.org";
 pub const HOST_NAME: &str = "zen_slim_host";
 
@@ -85,6 +86,32 @@ pub fn apply_preset(
     host_manifest_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<(), String> {
+    let home = home_dir()?;
+    apply_preset_with_home(
+        profile,
+        &home,
+        preset,
+        with_extension,
+        with_shield,
+        xpi_path,
+        shield_xpi_path,
+        host_manifest_dir,
+        dry_run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_preset_with_home(
+    profile: &Path,
+    home: &Path,
+    preset: Preset,
+    with_extension: bool,
+    with_shield: bool,
+    xpi_path: Option<&Path>,
+    shield_xpi_path: Option<&Path>,
+    host_manifest_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<(), String> {
     let block = render_managed_block(preset, with_extension, with_shield);
     let user_js_path = profile.join("user.js");
     let backup_path = profile.join("user.js.zen-slim.bak");
@@ -141,7 +168,7 @@ pub fn apply_preset(
         })?;
         println!("Installed extension -> {}", dest_xpi.display());
 
-        let manifest_path = install_native_host_manifest(host_manifest_dir)?;
+        let manifest_path = install_native_host_manifest_in(home, host_manifest_dir)?;
         println!(
             "Registered native messaging host -> {}",
             manifest_path.display()
@@ -205,14 +232,14 @@ fn resolve_xpi_path(
     ))
 }
 
-pub fn install_native_host_manifest(
+pub(crate) fn install_native_host_manifest_in(
+    home: &Path,
     manifest_dir_override: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to determine current executable path: {e}"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
 
-    let home = home_dir()?;
     let libexec = home.join(".local/libexec");
     fs::create_dir_all(&libexec)
         .map_err(|e| format!("failed to create {}: {e}", libexec.display()))?;
@@ -241,7 +268,7 @@ pub fn install_native_host_manifest(
         "description": "zen-slim Rust memory supervisor and tab discard host",
         "path": host_link.to_string_lossy(),
         "type": "stdio",
-        "allowed_extensions": [EXT_ID]
+        "allowed_extensions": [EXT_ID, POWER_EXT_ID]
     });
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     fs::write(&manifest_path, format!("{text}\n"))
@@ -249,7 +276,11 @@ pub fn install_native_host_manifest(
     Ok(manifest_path)
 }
 
-pub fn revert_preset(profile: &Path) -> Result<(), String> {
+pub(crate) fn revert_preset_at(
+    profile: &Path,
+    home: &Path,
+    manifest_dir_override: Option<&Path>,
+) -> Result<(), String> {
     let user_js_path = profile.join("user.js");
     let backup_path = profile.join("user.js.zen-slim.bak");
 
@@ -286,6 +317,31 @@ pub fn revert_preset(profile: &Path) -> Result<(), String> {
         }
     }
 
+    remove_native_host_artifacts(home, manifest_dir_override)?;
+    Ok(())
+}
+
+fn remove_native_host_artifacts(
+    home: &Path,
+    manifest_dir_override: Option<&Path>,
+) -> Result<(), String> {
+    let manifest_dir = match manifest_dir_override {
+        Some(d) => d.to_path_buf(),
+        None => home.join(".mozilla/native-messaging-hosts"),
+    };
+    let manifest_path = manifest_dir.join(format!("{HOST_NAME}.json"));
+    if manifest_path.exists() {
+        fs::remove_file(&manifest_path)
+            .map_err(|e| format!("failed to remove {}: {e}", manifest_path.display()))?;
+        println!("Removed native host manifest {}", manifest_path.display());
+    }
+
+    let host_path = home.join(".local/libexec/zen-slim-host");
+    if host_path.symlink_metadata().is_ok() {
+        fs::remove_file(&host_path)
+            .map_err(|e| format!("failed to remove {}: {e}", host_path.display()))?;
+        println!("Removed native host {}", host_path.display());
+    }
     Ok(())
 }
 
@@ -309,6 +365,7 @@ fn known_extension_label(filename: &str) -> Option<&'static str> {
         "clearcache@michel.de.almeida.xpi" => Some("Clear Cache"),
         "SaveImageAsType@d7om.dev.xpi" => Some("Save Image As Type"),
         "zen-slim@neonbrowser.org.xpi" => Some("zen-slim Tab Unloader"),
+        "zen-slim-power@neonbrowser.org.xpi" => Some("zen-slim Power Companion"),
         "zen-shield@neonbrowser.org.xpi" => Some("zen-shield Rust-WASM Privacy & Security"),
         "jid1-BoFifL9Vbdl2zQ@jetpack.xpi" => Some("Decentraleyes (replaced by dFPI / zen-shield)"),
         "{0e10f3d7-07f6-4f12-97b9-9b27e07139a5}.xpi" => {
@@ -433,4 +490,145 @@ pub fn audit_profile(profile: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zen-slim-profile-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_xpi(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, b"fake-xpi").unwrap();
+        p
+    }
+
+    #[test]
+    fn revert_cleans_host_manifest_symlink_and_added_prefs() {
+        let root = temp_dir("revert");
+        let home = root.join("home");
+        let profile = root.join("profile");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let xpi = make_xpi(&root, "slim.xpi");
+
+        let original = "user_pref(\"custom.keep\", true);\n";
+        let user_js = profile.join("user.js");
+        fs::write(&user_js, original).unwrap();
+
+        apply_preset_with_home(
+            &profile,
+            &home,
+            Preset::Balanced,
+            true,
+            false,
+            Some(&xpi),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let manifest = home
+            .join(".mozilla/native-messaging-hosts")
+            .join(format!("{HOST_NAME}.json"));
+        let host_link = home.join(".local/libexec/zen-slim-host");
+        assert!(manifest.exists());
+        assert!(host_link.symlink_metadata().is_ok());
+        let applied = fs::read_to_string(&user_js).unwrap();
+        assert!(applied.contains("custom.keep"));
+        assert!(applied.contains("xpinstall.signatures.required"));
+
+        revert_preset_at(&profile, &home, None).unwrap();
+
+        assert!(!manifest.exists());
+        assert!(host_link.symlink_metadata().is_err());
+        assert_eq!(fs::read_to_string(&user_js).unwrap(), original);
+        assert!(!profile
+            .join("extensions")
+            .join(format!("{EXT_ID}.xpi"))
+            .exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_removes_created_user_js_and_custom_manifest_dir() {
+        let root = temp_dir("revert-new");
+        let home = root.join("home");
+        let profile = root.join("profile");
+        let manifest_dir = root.join("custom-hosts");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let xpi = make_xpi(&root, "slim.xpi");
+
+        apply_preset_with_home(
+            &profile,
+            &home,
+            Preset::Aggressive,
+            true,
+            false,
+            Some(&xpi),
+            None,
+            Some(&manifest_dir),
+            false,
+        )
+        .unwrap();
+
+        let user_js = profile.join("user.js");
+        let manifest = manifest_dir.join(format!("{HOST_NAME}.json"));
+        assert!(user_js.exists());
+        assert!(manifest.exists());
+
+        revert_preset_at(&profile, &home, Some(&manifest_dir)).unwrap();
+
+        assert!(!user_js.exists());
+        assert!(!manifest.exists());
+        assert!(home
+            .join(".local/libexec/zen-slim-host")
+            .symlink_metadata()
+            .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revert_leaves_malformed_block_and_removes_host_artifacts() {
+        let root = temp_dir("revert-malformed");
+        let home = root.join("home");
+        let profile = root.join("profile");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        install_native_host_manifest_in(&home, None).unwrap();
+        let malformed = "user_pref(\"custom.pref\", 1);\n// >>> zen-slim managed block (start)\nuser_pref(\"custom.after\", 2);\n";
+        fs::write(profile.join("user.js"), malformed).unwrap();
+
+        revert_preset_at(&profile, &home, None).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(profile.join("user.js")).unwrap(),
+            malformed
+        );
+        assert!(!home
+            .join(".mozilla/native-messaging-hosts")
+            .join(format!("{HOST_NAME}.json"))
+            .exists());
+        assert!(home
+            .join(".local/libexec/zen-slim-host")
+            .symlink_metadata()
+            .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
