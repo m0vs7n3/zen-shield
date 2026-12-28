@@ -7,6 +7,7 @@ import {
   readText,
   readJson,
   listFiles,
+  clone,
   createHarness,
   loadSlimBackground,
 } from "./harness.mjs";
@@ -214,7 +215,7 @@ describe("zen-slim baseline: config and messages", () => {
       `upper bound clamp expected, got ${cfg.idleHiddenMinutes}`
     );
     cfg = await setConfig(h, { idleHiddenMinutes: "45" });
-    assert.equal(cfg.idleHiddenMinutes, 45, "numeric string parsed within bounds");
+    assert.equal(cfg.idleHiddenMinutes, 60, "non-number idle minutes rejected to default 60");
     cfg = await setConfig(h, { allowlistHosts: ["Example.COM", "bad host", "", "ok.test"] });
     assert.ok(Array.isArray(cfg.allowlistHosts));
     assert.ok(cfg.allowlistHosts.some((x) => x.toLowerCase() === "example.com"));
@@ -290,6 +291,168 @@ describe("zen-slim baseline: config and messages", () => {
     assert.equal(typeof res.error.code, "string");
     assert.equal(res.error.code, "power_unavailable");
     assert.equal(typeof res.error.message, "string");
+  });
+
+  test("external powerPolicyRequest requires power companion sender id", async () => {
+    const h = await loadSlim({ tabs: [tab(1, { active: true })] });
+    const okRes = await h.sendExternalMessage({ type: "powerPolicyRequest" });
+    assert.equal(okRes.ok, true, `valid sender accepted: ${JSON.stringify(okRes)}`);
+    assert.equal(okRes.data.config.schema, 2);
+    assert.ok(Array.isArray(okRes.data.config.allowlistHosts));
+    const forbidden = await h.sendExternalMessage(
+      { type: "powerPolicyRequest" },
+      { id: "zen-slim@neonbrowser.org" }
+    );
+    assert.equal(forbidden.ok, false);
+    assert.equal(forbidden.error.code, "forbidden");
+    const noSender = await h.sendExternalMessage({ type: "powerPolicyRequest" }, {});
+    assert.equal(noSender.ok, false);
+    assert.equal(noSender.error.code, "forbidden");
+  });
+
+  test("updateConfig storage failure returns storage_failed and keeps previous config", async () => {
+    const h = await loadSlim({ tabs: [tab(1, { active: true })] });
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async () => {
+      throw new Error("quota exceeded");
+    };
+    const res = await sendSlim(h, { type: "updateConfig", patch: { protectPinned: false } });
+    assert.equal(res.ok, false, "storage failure must surface error");
+    assert.equal(res.error.code, "storage_failed");
+    assert.equal(typeof res.error.message, "string");
+    h.browser.storage.local.set = origSet;
+    const st = await sendSlim(h, { type: "getState" });
+    assert.equal(st.data.config.protectPinned, true, "previous config kept after failed save");
+  });
+
+  test("power companion errors map to basic mode", async () => {
+    const h = await loadSlim({
+      tabs: [tab(1, { active: true })],
+      powerExt: {
+        handler: async (msg) => {
+          if (msg.type === "powerState") {
+            return { ok: true, data: { connected: false, error: "engine_unavailable", memory: null } };
+          }
+          return { ok: true, data: {} };
+        },
+      },
+    });
+    const res = await sendSlim(h, { type: "getState" });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.mode, "basic", "engine_unavailable never advertises power mode");
+    assert.equal(res.data.power.available, false);
+    assert.equal(res.data.power.connected, false);
+    assert.equal(res.data.power.error, "engine_unavailable");
+    assert.equal(res.data.power.memory, null);
+  });
+
+  test("updateConfig pushes powerPolicy snapshot to the power companion", async () => {
+    const pushes = [];
+    const h = await loadSlim({
+      tabs: [tab(1, { active: true })],
+      powerExt: {
+        handler: (msg) => {
+          if (msg.type === "powerPolicy") pushes.push(clone(msg));
+          if (msg.type === "powerState") {
+            return { ok: true, data: { connected: false, error: null, memory: null } };
+          }
+          return { ok: true, data: { config: null } };
+        },
+      },
+    });
+    await setConfig(h, { protectPinned: false, allowlistHosts: ["keep.test"] });
+    await h.flush(4);
+    const last = pushes.filter((m) => m.type === "powerPolicy").at(-1);
+    assert.ok(last, "powerPolicy push sent to power companion");
+    assert.equal(last.config.protectPinned, false);
+    assert.ok(last.config.allowlistHosts.includes("keep.test"));
+  });
+
+  test("healthy power companion state is exposed as power mode with validated memory", async () => {
+    const h = await loadSlim({
+      tabs: [tab(1, { active: true })],
+      powerExt: {
+        handler: (msg) => {
+          if (msg.type === "powerState") {
+            return {
+              ok: true,
+              data: {
+                connected: true,
+                error: null,
+                memory: { browserPssMib: 777, availMib: 2222, totalMib: 8192, processes: 9 },
+              },
+            };
+          }
+          return { ok: true, data: { config: null } };
+        },
+      },
+    });
+    const res = await sendSlim(h, { type: "getState" });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.mode, "power");
+    assert.equal(res.data.power.available, true);
+    assert.equal(res.data.power.connected, true);
+    assert.deepEqual(res.data.power.memory, {
+      browserPssMib: 777,
+      availMib: 2222,
+      totalMib: 8192,
+      processes: 9,
+    });
+  });
+
+  test("compact action times out after 15s when power companion never answers", async () => {
+    let compactCalls = 0;
+    const h = await loadSlim({
+      tabs: [tab(1, { active: true })],
+      powerExt: {
+        handler: (msg) => {
+          if (msg.type === "powerState") {
+            return { ok: true, data: { connected: true, error: null, memory: { browserPssMib: 900, availMib: 3000, totalMib: 8192, processes: 12 } } };
+          }
+          if (msg.type === "powerCompact") {
+            compactCalls++;
+            return new Promise(() => {});
+          }
+          if (msg.type === "powerPolicy") return { ok: true, data: { config: null } };
+          return { ok: true, data: {} };
+        },
+      },
+    });
+    assert.equal(compactCalls, 0);
+    let settled = false;
+    let result;
+    const p = h.sendMessage({ type: "action", action: "compact" });
+    p.then((r) => { settled = true; result = r; });
+    await h.flush(4);
+    assert.equal(compactCalls, 1, "compact request issued after probe");
+    h.clock.tick(14900);
+    await h.flush(4);
+    assert.equal(settled, false, "still waiting before 15s timeout");
+    h.clock.tick(200);
+    await h.flush(6);
+    assert.equal(settled, true, "compact action settled after 15s timeout");
+    assert.equal(result.ok, false);
+    assert.equal(typeof result.error.code, "string");
+    assert.match(result.error.message, /respond|timeout|unavailable/i);
+  });
+
+  test("compact action succeeds with power companion response and reports freed MiB", async () => {
+    const h = await loadSlim({
+      tabs: [tab(1, { active: true })],
+      powerExt: {
+        handler: (msg) => {
+          if (msg.type === "powerState") {
+            return { ok: true, data: { connected: true, error: null, memory: { browserPssMib: 900, availMib: 3000, totalMib: 8192, processes: 12 } } };
+          }
+          if (msg.type === "powerCompact") return { ok: true, data: { freed: 123 } };
+          if (msg.type === "powerPolicy") return { ok: true, data: { config: null } };
+          return { ok: true, data: {} };
+        },
+      },
+    });
+    const res = await sendSlim(h, { type: "action", action: "compact" });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.data, { freed: 123, mode: "power" });
   });
 });
 
@@ -405,25 +568,25 @@ describe("zen-slim baseline: manual freeze actions", () => {
     tab(7, { hidden: true, discarded: true, url: "https://already.test/" }),
   ];
 
-  test("freezeHidden discards eligible hidden tabs only, returns envelope freed count", async () => {
+  test("freezeHidden discards eligible non-active background tabs (hidden flag ignored)", async () => {
     const h = await loadSlim({ tabs: freezeTabs() });
     const cfg = await setConfig(h, { allowlistHosts: ["blocked.test"] });
     assert.equal(cfg.autoDiscardHidden, false, "manual action works with auto off");
     const res = await sendSlim(h, { type: "action", action: "freezeHidden" });
     assert.equal(res.ok, true);
-    assert.deepEqual(flattenDiscards(h), [2], "only eligible hidden tab discarded");
+    assert.deepEqual(flattenDiscards(h), [2, 6], "all eligible non-active tabs; tab.hidden ignored");
     assert.ok(res.data, "data present");
-    assert.equal(res.data.freed, 1, "freed reports number of tabs frozen");
+    assert.equal(res.data.freed, 2, "freed reports number of tabs frozen");
     assert.equal(res.data.mode, "basic");
     const st = await sendSlim(h, { type: "getState" });
-    assert.equal(st.data.tabs.sleeping, 2, "previous + newly discarded");
+    assert.equal(st.data.tabs.sleeping, 3, "previous + newly discarded");
     assert.ok(st.data.lastAction, "lastAction populated");
     assert.equal(typeof st.data.lastAction.kind, "string");
-    assert.equal(st.data.lastAction.freed, 1);
+    assert.equal(st.data.lastAction.freed, 2);
     assert.equal(typeof st.data.lastAction.at, "number");
   });
 
-  test("freezeOther discards eligible non-active tabs including visible background tabs", async () => {
+  test("freezeOther is a legacy alias for the same background-tab eligibility", async () => {
     const h = await loadSlim({ tabs: freezeTabs() });
     await setConfig(h, { allowlistHosts: ["blocked.test"] });
     const res = await sendSlim(h, { type: "action", action: "freezeOther" });
@@ -438,7 +601,7 @@ describe("zen-slim baseline: manual freeze actions", () => {
     await setConfig(h, { protectPinned: false, protectAudible: false, allowlistHosts: ["blocked.test"] });
     const res = await sendSlim(h, { type: "action", action: "freezeHidden" });
     assert.equal(res.ok, true);
-    assert.deepEqual(flattenDiscards(h), [2, 3, 4], "unprotected hidden tabs discarded");
+    assert.deepEqual(flattenDiscards(h), [2, 3, 4, 6], "unprotected non-active background tabs discarded");
   });
 
   test("freeze actions never discard active or already-discarded tabs", async () => {
@@ -533,8 +696,14 @@ describe("zen-slim baseline popup", () => {
     const { h } = await withSlimPopup();
     const text = h.visibleText();
     assert.match(text, /Basic mode/i);
-    assert.match(text, /Freeze hidden tabs/i);
-    assert.match(text, /Freeze other tabs/i);
+    assert.match(text, /Freeze background tabs/i);
+    assert.doesNotMatch(text, /Freeze hidden tabs/i);
+    assert.doesNotMatch(text, /Freeze other tabs/i);
+    assert.equal(h.$("freeze-other"), null, "no legacy #freeze-other control");
+    const primary = h.$("freeze-hidden");
+    assert.ok(primary, "#freeze-hidden exists");
+    assert.equal(primary.textContent.trim(), "Freeze background tabs");
+    assert.ok(primary.classList.contains("primary"), "freeze button is primary");
     assert.doesNotMatch(text, /Memory manager active/i);
     assert.doesNotMatch(text, /\b(PSS|Procs|MiB|GiB)\b/i, "no memory numbers in basic mode");
     assert.doesNotMatch(text, /Measuring memory|Zen PSS/i);
@@ -549,26 +718,20 @@ describe("zen-slim baseline popup", () => {
     assert.equal(h.errors.length, 0, `popup errors: ${h.errors.map(String).join("; ")}`);
   });
 
-  test("basic mode freeze buttons send action messages and update footer/last action", async () => {
+  test("basic mode freeze button sends freezeHidden action and shows background-tab toast", async () => {
     const { h, messages } = await withSlimPopup();
-    const hiddenBtn = h.buttonByText(/Freeze hidden tabs/i);
-    assert.ok(hiddenBtn, "Freeze hidden tabs button");
-    h.click(hiddenBtn);
+    const backgroundBtn = h.buttonByText(/Freeze background tabs/i) || h.$("freeze-hidden");
+    assert.ok(backgroundBtn, "Freeze background tabs button");
+    assert.equal(h.$("freeze-other"), null, "no Freeze other tabs button");
+    h.click(backgroundBtn);
     await h.flush();
     await h.flush();
     assert.ok(
       messages.some((m) => m.type === "action" && m.action === "freezeHidden"),
       "freezeHidden action sent"
     );
-    const otherBtn = h.buttonByText(/Freeze other tabs/i);
-    assert.ok(otherBtn, "Freeze other tabs button");
-    h.click(otherBtn);
-    await h.flush();
-    await h.flush();
-    assert.ok(
-      messages.some((m) => m.type === "action" && m.action === "freezeOther"),
-      "freezeOther action sent"
-    );
+    assert.ok(!messages.some((m) => m.type === "action" && m.action === "freezeOther"), "no freezeOther sent");
+    assert.match(h.$("footer").textContent, /background tab/i);
     assert.equal(h.errors.length, 0);
   });
 
@@ -641,6 +804,22 @@ describe("zen-slim baseline popup", () => {
     const allow = h.$("allowlist") || h.document.querySelector("textarea") || findControl(h, /allowlist|keep awake/i);
     assert.ok(allow, "allowlist control");
     assert.match(h.document.body.textContent, /Sleep hidden tabs after/i);
+  });
+
+  test("engine_unavailable shows basic mode + banner, never Memory manager active", async () => {
+    const state = basicState({
+      mode: "basic",
+      power: { available: false, connected: false, error: "engine_unavailable", memory: null },
+    });
+    const { h } = await withSlimPopup({ state });
+    const text = h.visibleText();
+    assert.match(text, /Basic mode/i);
+    assert.match(text, /Power engine unavailable — running in basic mode\./);
+    assert.doesNotMatch(text, /Memory manager active/i);
+    assert.equal(h.$("power-section").hidden, true);
+    assert.equal(h.$("compact-row").hidden, true);
+    assert.doesNotMatch(text, /\b(PSS|Procs|MiB|GiB)\b/i);
+    assert.equal(h.errors.length, 0);
   });
 
   test("popup handles failed getState envelope without uncaught errors or fake gauge", async () => {

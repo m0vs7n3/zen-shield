@@ -2,6 +2,7 @@ import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import fs from "node:fs";
+import vm from "node:vm";
 import {
   SLIM_POWER_EXT,
   readText,
@@ -87,7 +88,8 @@ async function loadPower(opts = {}) {
     tabs: opts.tabs || [],
     storage: opts.storage,
     nativeHost: host,
-    zenSlimEngine: engine.api,
+    ...(opts.noEngine ? {} : { zenSlimEngine: engine.api }),
+    externalHandlers: opts.externalHandlers,
     extensionId: "zen-slim-power@neonbrowser.org",
     ...opts.extra,
   });
@@ -434,4 +436,323 @@ describe("zen-slim power companion: external messages and native host", () => {
       assert.equal(typeof res.error.message, "string");
     }
   });
+
+  test("power tick pulls baseline policy via powerPolicyRequest and enforces it", async () => {
+    const policyRequests = [];
+    const host = makeHost({ browser_pss_mib: 2000, avail_mib: 4096, total_mib: 8192, processes: 18 });
+    const h = await loadPower({
+      host,
+      tabs: [
+        tab(1, { active: true, url: "https://active.test/" }),
+        tab(2, { pinned: true, url: "https://pinned.test/" }),
+        tab(3, { audible: true, url: "https://audio.test/" }),
+        tab(4, { url: "https://sub.blocked.test/page" }),
+        tab(5, { url: "https://work.test/page" }),
+        tab(6, { url: "https://news.test/story" }),
+      ],
+      externalHandlers: {
+        "zen-slim@neonbrowser.org": async (msg) => {
+          policyRequests.push(clone(msg));
+          if (msg.type === "powerPolicyRequest") {
+            return {
+              ok: true,
+              data: {
+                config: {
+                  schema: 2,
+                  enabled: true,
+                  autoDiscardHidden: false,
+                  idleHiddenMinutes: 60,
+                  protectPinned: true,
+                  protectAudible: true,
+                  allowlistHosts: ["blocked.test"],
+                },
+              },
+            };
+          }
+          return { ok: false, error: { code: "unknown", message: "unexpected" } };
+        },
+      },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.ok(policyRequests.length >= 1, "power tick requested baseline policy");
+    assert.equal(policyRequests[0].type, "powerPolicyRequest");
+    assert.deepEqual(
+      flattenDiscards(h),
+      [5, 6],
+      "tick discards only eligible tabs after honoring pulled pinned/audible/allowlist policy"
+    );
+  });
+
+  test("power tick discards nothing when baseline policy is unavailable", async () => {
+    const host = makeHost({ browser_pss_mib: 2500, avail_mib: 512, total_mib: 8192, processes: 20 });
+    const h = await loadPower({
+      host,
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" }), tab(3, { url: "https://news.test/" })],
+      externalHandlers: {
+        "zen-slim@neonbrowser.org": async () => ({
+          ok: false,
+          error: { code: "unavailable", message: "baseline offline" },
+        }),
+      },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(flattenDiscards(h), [], "no discard when baseline policy cannot be obtained");
+  });
+
+  test("power tick discards nothing when baseline config.enabled is false", async () => {
+    const policyRequests = [];
+    const host = makeHost({ browser_pss_mib: 2500, avail_mib: 512, total_mib: 8192, processes: 20 });
+    const h = await loadPower({
+      host,
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" })],
+      externalHandlers: {
+        "zen-slim@neonbrowser.org": async (msg) => {
+          policyRequests.push(clone(msg));
+          return {
+            ok: true,
+            data: { config: { enabled: false, protectPinned: true, protectAudible: true, allowlistHosts: [] } },
+          };
+        },
+      },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(flattenDiscards(h), [], "disabled baseline suppresses power tick discards");
+  });
+
+  test("powerPolicy push is handled, normalized, and used as fallback when pull fails", async () => {
+    const host = makeHost({ browser_pss_mib: 2200, avail_mib: 4096, total_mib: 8192, processes: 16 });
+    const h = await loadPower({
+      host,
+      tabs: [
+        tab(1, { active: true }),
+        tab(2, { pinned: true, url: "https://pinned.test/" }),
+        tab(3, { url: "https://sub.keep.test/" }),
+        tab(4, { url: "https://work.test/" }),
+      ],
+      externalHandlers: {
+        "zen-slim@neonbrowser.org": async () => ({
+          ok: false,
+          error: { code: "unavailable", message: "pull refused" },
+        }),
+      },
+    });
+    const push = await sendPower(h, {
+      type: "powerPolicy",
+      config: {
+        enabled: true,
+        protectPinned: true,
+        protectAudible: false,
+        allowlistHosts: ["KEEP.test"],
+      },
+    });
+    assert.equal(push && push.ok, true, `powerPolicy push envelope: ${JSON.stringify(push)}`);
+    assert.equal(push.data.config.enabled, true);
+    assert.equal(push.data.config.protectAudible, false);
+    assert.deepEqual(push.data.config.allowlistHosts, ["keep.test"]);
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(flattenDiscards(h), [4], "tick falls back to pushed policy: pinned+allowlisted protected");
+
+    const forbidden = await h.sendExternalMessage(
+      { type: "powerPolicy", config: { enabled: false } },
+      { id: "evil@example.org" }
+    );
+    assert.equal(forbidden.ok, false);
+    assert.equal(forbidden.error.code, "forbidden");
+  });
+
+  test("missing experiment API returns engine_unavailable and never discards", async () => {
+    const host = makeHost({ browser_pss_mib: 3000, avail_mib: 128, total_mib: 8192, processes: 25 });
+    const h = await loadPower({
+      noEngine: true,
+      host,
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" })],
+      externalHandlers: {
+        "zen-slim@neonbrowser.org": async () => ({
+          ok: true,
+          data: { config: { enabled: true, protectPinned: true, protectAudible: true, allowlistHosts: [] } },
+        }),
+      },
+    });
+    const st = await sendPower(h, { type: "powerState" });
+    assert.equal(st.ok, true);
+    assert.deepEqual(st.data, { connected: false, error: "engine_unavailable", memory: null });
+    const compact = await sendPower(h, { type: "powerCompact" });
+    assert.equal(compact.ok, false);
+    assert.equal(compact.error.code, "engine_unavailable");
+    const press = await sendPower(h, {
+      type: "powerPressureDiscard",
+      config: {
+        pssCeilingMib: 1200,
+        minAvailRamMib: 2048,
+        protectPinned: true,
+        protectAudible: true,
+        allowlistHosts: [],
+      },
+    });
+    assert.equal(press && press.ok, true);
+    assert.equal(press.data.freed, 0);
+    assert.deepEqual(flattenDiscards(h), []);
+    assert.equal(h.runtimeConnectNativeCalls.length, 0, "no native host connection without experiment API");
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(4);
+    assert.deepEqual(flattenDiscards(h), [], "tick never discards with engine unavailable");
+  });
+
+  test("powerConfig storage requires finite positive numbers and strict booleans", async () => {
+    const baselinePolicy = async (msg) => {
+      assert.equal(msg.type, "powerPolicyRequest");
+      return {
+        ok: true,
+        data: { config: { enabled: true, protectPinned: true, protectAudible: true, allowlistHosts: [] } },
+      };
+    };
+    // Valid numeric ceiling 5000 > 2000 PSS => healthy, no discards.
+    let h = await loadPower({
+      host: makeHost({ browser_pss_mib: 2000, avail_mib: 4096, total_mib: 8192, processes: 12 }),
+      storage: { powerConfig: { schema: 1, enabled: true, pssCeilingMib: 5000, minAvailRamMib: 2048 } },
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" })],
+      externalHandlers: { "zen-slim@neonbrowser.org": baselinePolicy },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(flattenDiscards(h), [], "valid high ceiling keeps RAM healthy");
+
+    // String threshold must be rejected (fallback default 1200) => 2000 PSS is pressure.
+    h = await loadPower({
+      host: makeHost({ browser_pss_mib: 2000, avail_mib: 4096, total_mib: 8192, processes: 12 }),
+      storage: { powerConfig: { schema: 1, enabled: "yes", pssCeilingMib: "5000", minAvailRamMib: "100000" } },
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" })],
+      externalHandlers: { "zen-slim@neonbrowser.org": baselinePolicy },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(
+      flattenDiscards(h),
+      [2],
+      "invalid string thresholds/enabled ignored to safe defaults (enabled true, ceiling 1200)"
+    );
+
+    // Explicit boolean enabled:false disables tick.
+    h = await loadPower({
+      host: makeHost({ browser_pss_mib: 3000, avail_mib: 128, total_mib: 8192, processes: 20 }),
+      storage: { powerConfig: { schema: 1, enabled: false, pssCeilingMib: 100, minAvailRamMib: 100000 } },
+      tabs: [tab(1, { active: true }), tab(2, { url: "https://work.test/" })],
+      externalHandlers: { "zen-slim@neonbrowser.org": baselinePolicy },
+    });
+    await h.fireAlarm("zen-slim-power-tick");
+    await h.flush(6);
+    assert.deepEqual(flattenDiscards(h), [], "enabled:false disables power tick");
+  });
+
 });
+
+describe("zen-slim power experiment API: split-view detection", () => {
+  function loadExperimentEngine(tabs) {
+    const src = readText(path.join(SLIM_POWER_EXT, "experiment-apis", "zenSlimEngine.js"));
+    const win = {
+      closed: false,
+      gZenWorkspaces: { activeWorkspace: "ws1", allStoredTabs: tabs },
+    };
+    const ctx = {
+      ExtensionAPI: class {},
+      ChromeUtils: { importESModule: () => ({}) },
+      Services: {
+        wm: {
+          getEnumerator(kind) {
+            let served = false;
+            return {
+              hasMoreElements: () => !served,
+              getNext: () => {
+                served = true;
+                return win;
+              },
+            };
+          },
+        },
+      },
+      Cc: {},
+      Ci: {},
+      console,
+      Date,
+      URL,
+      setTimeout,
+      clearTimeout,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      Error,
+      JSON,
+    };
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(src, ctx, { filename: "zenSlimEngine.js" });
+    return ctx.zenSlimEngine;
+  }
+
+  function makeEngineTab(id, { containerAttr = null, splitQuery = [] } = {}) {
+    const container = containerAttr === null
+      ? { getAttribute: () => null }
+      : { getAttribute: (name) => (name === "zen-split" ? containerAttr : null) };
+    const linkedBrowser = {
+      closest(selector) {
+        return selector === ".browserSidebarContainer" ? container : null;
+      },
+      querySelectorAll(selector) {
+        return selector === ".browserSidebarContainer[zen-split]" ? splitQuery : [];
+      },
+      hasBeforeUnload: false,
+      browsingContext: null,
+      pictureinpicture: false,
+    };
+    return {
+      tabId: id,
+      linkedPanel: {},
+      linkedBrowser,
+      getAttribute(name) {
+        return name === "zen-workspace-id" ? "ws1" : null;
+      },
+      hasAttribute() {
+        return false;
+      },
+      querySelectorAll(selector) {
+        return selector === ".browserSidebarContainer[zen-split]" ? splitQuery : [];
+      },
+      pictureinpicture: false,
+    };
+  }
+
+  test("detects split view from linkedBrowser.closest('.browserSidebarContainer') zen-split attribute", async () => {
+    const tabs = [
+      makeEngineTab(1, { containerAttr: "true" }),
+      makeEngineTab(2, { containerAttr: null }),
+      makeEngineTab(3, { containerAttr: null, splitQuery: [{}] }),
+    ];
+    const EngineClass = loadExperimentEngine(tabs);
+    assert.equal(typeof EngineClass, "function", "experiment API class exported");
+    const instance = new EngineClass();
+    const api = instance.getAPI({
+      extension: {
+        tabManager: {
+          tabTracker: { getId: (tab) => tab.tabId },
+        },
+      },
+    });
+    const details = await api.zenSlimEngine.getTabDetails();
+    assert.equal(details.length, 3);
+    const byId = new Map(details.map((d) => [d.id, d]));
+    assert.equal(byId.get(1).is_split, true, "closest .browserSidebarContainer zen-split attribute detects split");
+    assert.equal(byId.get(2).is_split, false, "ordinary tab is not split");
+    assert.equal(byId.get(3).is_split, true, "descendant .browserSidebarContainer[zen-split] detects split");
+    assert.equal(byId.get(1).in_active_workspace, true);
+    assert.equal(byId.get(1).is_discarded, false);
+  });
+});
+

@@ -409,6 +409,122 @@ describe("zen-shield background: config, state and envelopes", () => {
   });
 });
 
+describe("zen-shield background: snapshot recovery", () => {
+  test("invalid stored snapshot shapes are dropped/cleared before init", async () => {
+    for (const bad of [
+      "garbage-snapshot",
+      42,
+      [],
+      { domains: [] },
+      { domains: "not-an-object" },
+      { domains: null },
+    ]) {
+      const initSnapshots = [];
+      const h = await loadShieldBackground({
+        tabs: [ACTIVE_HTTP_TAB],
+        initialStorage: { heuristicSnapshot: bad },
+        coreHandler: (req, idx, harness) => {
+          if (req.cmd === "init") {
+            initSnapshots.push(req.snapshot);
+            return { ok: true };
+          }
+          return defaultCoreResponse(req, harness);
+        },
+      });
+      await h.flush();
+      assert.ok(initSnapshots.length >= 1, `init called for corrupt snapshot ${JSON.stringify(bad)}`);
+      assert.equal(initSnapshots[0], null, `corrupt snapshot ${JSON.stringify(bad)} not passed to core`);
+      assert.ok(
+        h.storageRemoveCalls.some((keys) => keys.includes("heuristicSnapshot")) ||
+          h.storageStore.heuristicSnapshot === undefined ||
+          h.storageStore.heuristicSnapshot === null,
+        "corrupt snapshot cleared from storage"
+      );
+      assert.ok(!h.storageStore.heuristicSnapshot, "no corrupt snapshot remains in storage store");
+      const st = await h.sendMessage({ type: "getState" });
+      assert.equal(st.ok, true);
+      assert.equal(st.data.ready, true, `shield ready after corrupt snapshot ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test("valid stored snapshot shape is passed to init and retained", async () => {
+    const snapshot = { v: 1, domains: { "tracker.test": { first_parties: ["a.test"] } } };
+    const initSnapshots = [];
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { heuristicSnapshot: snapshot },
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "init") {
+          initSnapshots.push(req.snapshot);
+          return { ok: true };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    assert.equal(initSnapshots.length, 1);
+    assert.deepEqual(initSnapshots[0], snapshot);
+    assert.ok(!h.storageRemoveCalls.some((keys) => keys.includes("heuristicSnapshot")));
+    assert.deepEqual(h.storageStore.heuristicSnapshot, snapshot);
+    assert.equal((await h.sendMessage({ type: "getState" })).data.ready, true);
+  });
+
+  test("init failure with a snapshot clears it and retries once without snapshot -> ready", async () => {
+    const snapshot = { v: 1, domains: { "tracker.test": {} } };
+    const initSnapshots = [];
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { heuristicSnapshot: snapshot },
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "init") {
+          initSnapshots.push(req.snapshot);
+          if (req.snapshot) {
+            return { ok: false, error: "invalid_snapshot" };
+          }
+          return { ok: true };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    assert.equal(initSnapshots.length, 2, "init retried once without snapshot");
+    assert.deepEqual(initSnapshots[0], snapshot);
+    assert.equal(initSnapshots[1], null, "retry sends snapshot:null");
+    assert.ok(
+      h.storageRemoveCalls.some((keys) => keys.includes("heuristicSnapshot")),
+      "bad snapshot cleared from storage on retry"
+    );
+    assert.ok(!h.storageStore.heuristicSnapshot, "storage snapshot removed");
+    const st = await h.sendMessage({ type: "getState" });
+    assert.equal(st.ok, true);
+    assert.equal(st.data.ready, true, "ready after snapshot-free retry");
+    assert.equal(st.data.error, null);
+  });
+
+  test("init failure with snapshot clears it even if retry fails, then reports error", async () => {
+    const snapshot = { v: 1, domains: {} };
+    const initSnapshots = [];
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { heuristicSnapshot: snapshot },
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "init") {
+          initSnapshots.push(req.snapshot);
+          return req.snapshot ? { ok: false, error: "invalid_snapshot" } : { ok: false, error: "engine_down" };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    assert.equal(initSnapshots.length, 2);
+    assert.equal(initSnapshots[1], null);
+    assert.ok(!h.storageStore.heuristicSnapshot);
+    const st = await h.sendMessage({ type: "getState" });
+    assert.equal(st.data.ready, false);
+    assert.match(String(st.data.error), /engine_down/);
+  });
+});
+
 describe("zen-shield background: promoted persistence", () => {
   test("promoted:true on a learning command persists exported snapshot", async () => {
     const h = await loadShieldBackground({
@@ -755,22 +871,22 @@ describe("zen-shield background: request/header pipelines", () => {
 });
 
 describe("zen-shield background: site actions (wipe / clearCache / retry)", () => {
-  test("site wipe uses browsingData for http/https origins and reports success", async () => {
+  test("site wipe uses one fixed browsingData hostnames call and reports success", async () => {
     const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
     await h.flush();
     const res = await h.sendMessage({ type: "site", host: "example.com", action: "wipe" });
     assert.equal(res.ok, true, "wipe envelope ok on success");
     assert.notEqual(res.data && res.data.ok, false);
-    const calls = h.browsingDataCalls;
-    assert.ok(calls.length >= 1, "browsingData.remove called");
-    const mergedTypes = {};
-    for (const c of calls) Object.assign(mergedTypes, c.types);
-    for (const t of ["cookies", "localStorage", "indexedDB", "serviceWorkers", "cacheStorage"]) {
-      assert.equal(mergedTypes[t], true, `wipe must clear ${t}`);
-    }
-    const blob = JSON.stringify(calls);
-    assert.match(blob, /example\.com/, "wipe targets host");
-    assert.match(blob, /https?:\/\/example\.com|hostnames/i, "wipe uses http(s) origins/hostnames");
+    assert.equal(h.browsingDataCalls.length, 1, "one browsingData.remove call");
+    const call = h.browsingDataCalls[0];
+    assert.deepEqual(call.options, { hostnames: ["example.com"] }, "valid hostnames API, no origins split");
+    assert.deepEqual(
+      call.types,
+      { cookies: true, localStorage: true, indexedDB: true, serviceWorkers: true },
+      "valid dataTypes; no unsupported cacheStorage"
+    );
+    assert.ok(!("origins" in call.options), "must not use origins split");
+    assert.ok(!call.types.cacheStorage, "cacheStorage not part of site wipe API");
   });
 
   test("site wipe reports failure when browsingData rejects (no false success)", async () => {
@@ -780,25 +896,33 @@ describe("zen-shield background: site actions (wipe / clearCache / retry)", () =
       throw new Error("browsingData denied");
     };
     const res = await h.sendMessage({ type: "site", host: "example.com", action: "wipe" });
-    const isSuccess = res && res.ok === true && !(res.data && res.data.ok === false);
-    assert.equal(isSuccess, false, "wipe must not report success when removal fails");
-    if (res && res.ok === false) {
-      assert.equal(typeof res.error.code, "string");
-      assert.equal(typeof res.error.message, "string");
-    }
+    assert.equal(res.ok, false, "wipe must fail when browsingData rejects");
+    assert.equal(res.error.code, "wipe_failed");
+    assert.equal(typeof res.error.message, "string");
+    assert.equal(h.browsingDataCalls.length, 1, "single hostnames removal attempted");
   });
 
-  test("site wipe reports failure on partial browsingData failure", async () => {
-    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+  test("burn-on-close uses the fixed hostnames API and suppresses wipe failures", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { config: { burn_on_close_hosts: ["burn.test"] } },
+      browsingDataHandler: async () => {
+        throw new Error("browsingData denied");
+      },
+    });
     await h.flush();
-    let n = 0;
-    h.browsingDataHandler = async () => {
-      n++;
-      if (n >= 2) throw new Error("second removal failed");
-    };
-    const res = await h.sendMessage({ type: "site", host: "example.com", action: "wipe" });
-    const isSuccess = res && res.ok === true && !(res.data && res.data.ok === false);
-    assert.equal(isSuccess, false, "partial wipe failure must not report success");
+    await h.fireTabUpdated(2, { url: "https://burn.test/page" });
+    await h.fireTabRemoved(2);
+    await h.flush(6);
+    assert.equal(h.browsingDataCalls.length, 1);
+    assert.deepEqual(h.browsingDataCalls[0].options, { hostnames: ["burn.test"] });
+    assert.deepEqual(h.browsingDataCalls[0].types, {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    });
+    assert.equal(h.errors.length, 0, "burn-on-close failure is swallowed");
   });
 
   test("clearCache clears cache and reloads active http(s) tab, not internal pages", async () => {
@@ -836,8 +960,14 @@ describe("zen-shield background: site actions (wipe / clearCache / retry)", () =
     assert.equal(h.browsingDataCalls.length, 0, "not wiped while another tab for host is open");
     await h.fireTabRemoved(3);
     await h.flush(6);
-    assert.ok(h.browsingDataCalls.length >= 1, "last close wipes site data");
-    assert.match(JSON.stringify(h.browsingDataCalls), /burn\.test/, "wipe targets closed host");
+    assert.equal(h.browsingDataCalls.length, 1, "last close wipes site data once");
+    assert.deepEqual(h.browsingDataCalls[0].options, { hostnames: ["burn.test"] });
+    assert.deepEqual(h.browsingDataCalls[0].types, {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    });
   });
 
   test("F9 clear-cache command clears cache and reloads active tab", async () => {

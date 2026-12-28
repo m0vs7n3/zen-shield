@@ -1218,10 +1218,23 @@ export function createHarness(options = {}) {
     tabs: clone(options.tabs || []),
     storage: clone(options.storage || options.initialStorage || {}),
     powerExt: options.powerExt || null,
+    externalHandlers: options.externalHandlers || {},
     nativeHost: options.nativeHost || null,
     document: null,
     context: null,
   };
+
+  const manifestGeckoId =
+    (manifest.browser_specific_settings &&
+      manifest.browser_specific_settings.gecko &&
+      manifest.browser_specific_settings.gecko.id) ||
+    "";
+  harness.defaultExternalSender =
+    manifestGeckoId === "zen-slim@neonbrowser.org"
+      ? { id: "zen-slim-power@neonbrowser.org" }
+      : manifestGeckoId === "zen-slim-power@neonbrowser.org"
+        ? { id: "zen-slim@neonbrowser.org" }
+        : { id: "test-sender@example" };
 
   // Sorted storage keys helpers -------------------------------------------------
   const storage = harness.storage;
@@ -1415,10 +1428,10 @@ export function createHarness(options = {}) {
     );
     return clone(res);
   };
-  harness.sendExternalMessage = async (msg, sender = {}) => {
+  harness.sendExternalMessage = async (msg, sender = harness.defaultExternalSender) => {
     harness.externalMessagesAll.push(clone(msg));
     const res = await withRealTimeout(
-      dispatchMessageListeners(messageExternal, msg, sender, false),
+      dispatchMessageListeners(messageExternal, msg, sender || {}, false),
       5000,
       `sendExternalMessage ${msg && msg.type}`
     );
@@ -1441,19 +1454,30 @@ export function createHarness(options = {}) {
         const msg = b;
         harness.runtimeSendMessageCalls.push({ to: dest, msg: clone(msg) });
         harness.queriedTabs.push({ kind: "sendMessage", to: dest, msg: clone(msg) });
-        if (options.powerExtEnabled === false || harness.powerExt === null) {
+        let target = harness.externalHandlers && harness.externalHandlers[dest];
+        if (!target && harness.powerExt && dest === "zen-slim-power@neonbrowser.org") {
+          target = harness.powerExt;
+        }
+        if (options.powerExtEnabled === false && dest === "zen-slim-power@neonbrowser.org") {
+          target = null;
+        }
+        if (!target) {
           return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
         }
-        const pe = harness.powerExt;
-        if (pe && typeof pe.handler === "function") {
-          try {
-            return Promise.resolve(pe.handler(clone(msg), dest)).then((r) => clone(r));
-          } catch (e) { return Promise.reject(e); }
+        const fn =
+          typeof target === "function"
+            ? target
+            : typeof target.handler === "function"
+              ? target.handler
+              : typeof target.onMessage === "function"
+                ? target.onMessage
+                : null;
+        if (!fn) {
+          return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
         }
-        if (pe && typeof pe.onMessage === "function") {
-          try { return Promise.resolve(pe.onMessage(clone(msg), dest)).then((r) => clone(r)); } catch (e) { return Promise.reject(e); }
-        }
-        return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
+        return Promise.resolve()
+          .then(() => fn(clone(msg), { id: manifestGeckoId }, dest))
+          .then((r) => clone(r));
       }
       harness.runtimeSendMessageCalls.push({ to: null, msg: clone(a) });
       harness.popupMessages.push(clone(a));

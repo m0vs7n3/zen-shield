@@ -1,0 +1,63 @@
+{
+  "description": "Real-world URL cleaner expectations mirrored by the Rust core regression tests. JS cannot execute the Rust core without a built wasm artifact, so this fixture is cross-checked against crates/zen-shield-core/src/url_cleaner.rs test names/literals; the Rust tests assert the actual cleaned values.",
+  "cases": [
+    {
+      "name": "netflix_s_t_preserved",
+      "input": "https://www.netflix.com/watch/123?s=track&t=42&keep=1",
+      "cleaned": "https://www.netflix.com/watch/123?s=track&t=42&keep=1",
+      "changed": false,
+      "rust_test": "site_rules_match_exact_or_subdomain_only"
+    },
+    {
+      "name": "dropbox_s_t_preserved",
+      "input": "https://www.dropbox.com/s/abc/file?t=123&s=456",
+      "cleaned": "https://www.dropbox.com/s/abc/file?t=123&s=456",
+      "changed": false,
+      "rust_test": "site_rules_match_exact_or_subdomain_only"
+    },
+    {
+      "name": "notamazon_untouched",
+      "input": "https://notamazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1",
+      "cleaned": "https://notamazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1",
+      "changed": false,
+      "rust_test": "site_rules_match_exact_or_subdomain_only"
+    },
+    {
+      "name": "amazon_strips_ref_qid_keeps_th",
+      "input": "https://www.amazon.com/dp/B001/ref=sr_1_1?tag=aff-20&qid=9&keep=1",
+      "cleaned": "https://www.amazon.com/dp/B001?keep=1",
+      "changed": true,
+      "rust_test": "strips_universal_and_site_tracking_params"
+    },
+    {
+      "name": "amazon_th_variant_kept",
+      "input": "https://www.amazon.com/dp/B001?th=1&psc=1",
+      "cleaned": "https://www.amazon.com/dp/B001?th=1&psc=1",
+      "changed": false,
+      "rust_test": "keeps_amazon_variant_params_and_filters_spotify_subdomains"
+    },
+    {
+      "name": "spotify_subdomain_strips_si",
+      "input": "https://open.spotify.com/track/abc?si=secret&nd=1&keep=2",
+      "cleaned": "https://open.spotify.com/track/abc?keep=2",
+      "changed": true,
+      "rust_test": "keeps_amazon_variant_params_and_filters_spotify_subdomains"
+    },
+    {
+      "name": "authorized_dealers_path_not_bypassed",
+      "input": "https://shop.example/posts/authorized-dealers?utm_source=x&keep=1",
+      "cleaned": "https://shop.example/posts/authorized-dealers?keep=1",
+      "changed": true,
+      "bypassed": false,
+      "rust_test": "oauth_bypass_matches_whole_path_segments"
+    },
+    {
+      "name": "oauth_exact_segment_bypassed",
+      "input": "https://auth.example/oauth/token?utm_source=keep",
+      "cleaned": "https://auth.example/oauth/token?utm_source=keep",
+      "changed": false,
+      "bypassed": true,
+      "rust_test": "oauth_bypass_matches_whole_path_segments"
+    }
+  ]
+}

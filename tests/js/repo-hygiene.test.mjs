@@ -18,6 +18,25 @@ function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function makeDummyXpi(file) {
+  const r = spawnSync(
+    "python3",
+    [
+      "-c",
+      `import sys, zipfile\n` +
+        `with zipfile.ZipFile(sys.argv[1], "w") as z:\n` +
+        `    z.writestr("manifest.json", '{"browser_specific_settings":{"gecko":{"id":"zen-slim-power@neonbrowser.org"}}}')\n`,
+      file,
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(r.status, 0, `create dummy xpi: ${r.stderr}`);
+}
+
+function makeDummyHost(file) {
+  fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+}
+
 describe("repo hygiene: packaging scripts", () => {
   test("package scripts exist and none use --offline", () => {
     const required = [
@@ -121,7 +140,8 @@ describe("repo hygiene: packaging scripts", () => {
     r = run(["scripts/zen-slim-power.py", "install", "--yes", ...baseArgs.slice(1)]);
     assert.equal(r.status, 0, `install failed: ${r.stderr}\n${r.stdout}`);
     assert.match(r.stdout, /SECURITY WARNING/i, "prints security warning");
-    assert.match(r.stdout, /extensions\.experiments\.enabled=true|experiments.*signature/i);
+    assert.match(r.stdout, /extensions\.experiments\.enabled=true/);
+    assert.match(r.stdout, /extensions\.autoDisableScopes=0/, "warns about autoDisableScopes");
 
     const hostManifest = path.join(home, ".mozilla", "native-messaging-hosts", "zen_slim_host.json");
     const hostBin = path.join(home, ".local", "libexec", "zen-slim-host");
@@ -137,6 +157,7 @@ describe("repo hygiene: packaging scripts", () => {
     const userJs = fs.readFileSync(path.join(profile, "user.js"), "utf8");
     assert.match(userJs, /extensions\.experiments\.enabled", true/);
     assert.match(userJs, /xpinstall\.signatures\.required", false/);
+    assert.match(userJs, /extensions\.autoDisableScopes", 0/, "autoDisableScopes pref present");
     assert.match(userJs, /\/\/ keep me/, "existing user.js preserved");
     const afterInstall = userJs;
 
@@ -149,6 +170,8 @@ describe("repo hygiene: packaging scripts", () => {
     r = run(["scripts/zen-slim-power.py", "status", ...baseArgs.slice(1)]);
     assert.equal(r.status, 0, `status failed: ${r.stderr}`);
     assert.match(r.stdout, /OK.*host binary/i);
+    assert.match(r.stdout, /OK\] pref extensions\.autoDisableScopes=0/);
+    assert.match(r.stdout, /OK\] pref extensions\.experiments\.enabled=true/);
 
     // Uninstall removes exactly what it added and restores user.js.
     r = run(["scripts/zen-slim-power.py", "uninstall", ...baseArgs.slice(1)]);
@@ -167,6 +190,108 @@ describe("repo hygiene: packaging scripts", () => {
     r = run(["scripts/zen-slim-power.py", "status", ...baseArgs.slice(1)]);
     assert.equal(r.status, 0, `status after uninstall: ${r.stderr}`);
     assert.match(r.stdout, /MISSING/, "status after uninstall reports missing host");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test("installer tolerates marker substring elsewhere in user.js, is idempotent, and uninstall preserves it", () => {
+    const root = tempDir("zen-slim-marker-test-");
+    const home = path.join(root, "home");
+    const profile = path.join(root, "profile");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(profile, { recursive: true });
+    const original =
+      '// note: text mentions // >>> zen-slim-power managed begin inline only\n' +
+      'user_pref("example.marker", "// <<< zen-slim-power managed end");\n';
+    fs.writeFileSync(path.join(profile, "user.js"), original);
+    const dummyBin = path.join(root, "dummy-host");
+    makeDummyHost(dummyBin);
+    const dummyXpi = path.join(root, "power.xpi");
+    makeDummyXpi(dummyXpi);
+    const run = (args) =>
+      spawnSync("python3", args, {
+        cwd: REPO,
+        encoding: "utf8",
+        env: { ...process.env, HOME: home },
+      });
+    const baseArgs = [
+      "scripts/zen-slim-power.py",
+      "--profile-dir",
+      profile,
+      "--home",
+      home,
+      "--xpi",
+      dummyXpi,
+      "--binary",
+      dummyBin,
+    ];
+    let r = run([baseArgs[0], "install", "--yes", ...baseArgs.slice(1)]);
+    assert.equal(r.status, 0, `install failed: ${r.stderr}\n${r.stdout}`);
+    const installed = fs.readFileSync(path.join(profile, "user.js"), "utf8");
+    assert.ok(installed.startsWith(original), "original marker-substring lines retained");
+    assert.equal(installed.split("\n").filter((l) => l.trim() === "// >>> zen-slim-power managed begin").length, 1);
+    assert.match(installed, /extensions\.autoDisableScopes", 0/);
+    assert.match(installed, /xpinstall\.signatures\.required", false/);
+    assert.match(installed, /extensions\.experiments\.enabled", true/);
+    // Idempotent second install.
+    r = run([baseArgs[0], "install", "--yes", ...baseArgs.slice(1)]);
+    assert.equal(r.status, 0, `re-install failed: ${r.stderr}`);
+    assert.equal(fs.readFileSync(path.join(profile, "user.js"), "utf8"), installed, "no duplicate block");
+    // Status sees all three prefs.
+    r = run([baseArgs[0], "status", ...baseArgs.slice(1)]);
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /OK\] pref extensions\.autoDisableScopes=0/);
+    assert.match(r.stdout, /OK\] pref extensions\.experiments\.enabled=true/);
+    assert.match(r.stdout, /OK\] pref xpinstall\.signatures\.required=false/);
+    // Uninstall removes exact managed block and all three prefs, keeping substring lines.
+    r = run([baseArgs[0], "uninstall", ...baseArgs.slice(1)]);
+    assert.equal(r.status, 0, `uninstall failed: ${r.stderr}`);
+    assert.equal(fs.readFileSync(path.join(profile, "user.js"), "utf8"), original);
+    assert.doesNotMatch(fs.readFileSync(path.join(profile, "user.js"), "utf8"), /autoDisableScopes/);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test("installer rolls back partial changes on failure and restores pre-existing files", () => {
+    const root = tempDir("zen-slim-rollback-test-");
+    const home = path.join(root, "home");
+    const profile = path.join(root, "profile");
+    fs.mkdirSync(path.join(home, ".local", "libexec"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".mozilla", "native-messaging-hosts"), { recursive: true });
+    fs.mkdirSync(profile, { recursive: true });
+    const oldHost = path.join(home, ".local", "libexec", "zen-slim-host");
+    const oldManifest = path.join(home, ".mozilla", "native-messaging-hosts", "zen_slim_host.json");
+    fs.writeFileSync(oldHost, "old-host-binary", { mode: 0o700 });
+    fs.writeFileSync(oldManifest, '{"name":"old-manifest"}\n');
+    const originalUserJs = 'user_pref("keep.me", true);\n';
+    fs.writeFileSync(path.join(profile, "user.js"), originalUserJs);
+    // Force failure during step 3: profile/extensions exists as a regular file.
+    fs.writeFileSync(path.join(profile, "extensions"), "not a directory");
+    const dummyBin = path.join(root, "dummy-host");
+    makeDummyHost(dummyBin);
+    const dummyXpi = path.join(root, "power.xpi");
+    makeDummyXpi(dummyXpi);
+    const r = spawnSync(
+      "python3",
+      [
+        "scripts/zen-slim-power.py",
+        "install",
+        "--yes",
+        "--profile-dir",
+        profile,
+        "--home",
+        home,
+        "--xpi",
+        dummyXpi,
+        "--binary",
+        dummyBin,
+      ],
+      { cwd: REPO, encoding: "utf8", env: { ...process.env, HOME: home } }
+    );
+    assert.notEqual(r.status, 0, "install must fail");
+    assert.match(r.stderr, /rolled back/i, "rollback reported");
+    assert.equal(fs.readFileSync(oldHost, "utf8"), "old-host-binary", "pre-existing host binary restored");
+    assert.equal(fs.readFileSync(oldManifest, "utf8"), '{"name":"old-manifest"}\n', "pre-existing manifest restored");
+    assert.equal(fs.readFileSync(path.join(profile, "user.js"), "utf8"), originalUserJs, "user.js untouched");
+    assert.equal(fs.readFileSync(path.join(profile, "extensions"), "utf8"), "not a directory", "blocking file untouched");
     fs.rmSync(root, { recursive: true, force: true });
   });
 });
