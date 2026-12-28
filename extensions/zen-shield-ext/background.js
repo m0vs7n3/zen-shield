@@ -1,6 +1,17 @@
 "use strict";
 
-const DEFAULT_CONFIG = {
+const CONFIG_SCHEMA = 2;
+const BOOLEAN_CONFIG_KEYS = [
+  "enabled",
+  "heuristic_enabled",
+  "lan_guard_enabled",
+  "url_cleaner_enabled",
+  "referer_trim_enabled",
+  "gpc_enabled",
+  "strict_block_learned",
+];
+const LIST_CONFIG_KEYS = ["allowlist_hosts", "burn_on_close_hosts"];
+const DEFAULT_CONFIG_VALUES = {
   enabled: true,
   heuristic_enabled: true,
   lan_guard_enabled: true,
@@ -8,43 +19,71 @@ const DEFAULT_CONFIG = {
   referer_trim_enabled: true,
   gpc_enabled: true,
   strict_block_learned: false,
-  ua_global: "default",
-  ua_per_domain: {},
   allowlist_hosts: [],
   burn_on_close_hosts: [],
-  canvas_noise_hosts: [],
 };
 
-const DNS_TTL_MS = 60 * 1000;
+const INIT_TIMEOUT_MS = 2000;
+const DNS_TIMEOUT_MS = 25;
+const DNS_SUCCESS_TTL_MS = 5 * 60 * 1000;
+const DNS_NEGATIVE_TTL_MS = 60 * 1000;
 const DNS_MAX_ENTRIES = 2048;
-const DNS_TIMEOUT_MS = 250;
+const MAX_KNOWN_DOMAINS = 1000;
 
-let config = { ...DEFAULT_CONFIG };
+let config = buildConfig(DEFAULT_CONFIG_VALUES, {});
 let wasmReady = false;
 let wasmError = null;
-let persistTimer = null;
-let registeredContentScripts = [];
+let lastStats = null;
 
-const sessionCanvasSeed = (() => {
-  const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  return (buf[0] >>> 0) || 0x9e3779b9;
-})();
+let configLoadedPromise = Promise.resolve();
+let storedSnapshot = null;
 
-// In-memory TTL LRU DNS cache: host -> { ips: string[], cname: string|null, expiresAt: number }
+let initPromise = null;
+let initAttempt = 0;
+let initTimer = null;
+let initResolve = null;
+
+let persistInFlight = null;
+let persistQueued = false;
+
+// host -> { ips, cname, negative, expiresAt }
 const dnsCache = new Map();
-// tabId -> current top-level URL
+// host -> Promise<info> (single-flight)
+const dnsInflight = new Map();
+
+// tabId -> current top-level URL / host
 const tabUrls = new Map();
+const tabHosts = new Map();
 // tabId -> Set<thirdPartyEtld>
 const tabThirdParties = new Map();
-// tabId -> host (for burn-on-close cleanup)
-const tabHosts = new Map();
-// tabId -> count of actions taken on this tab (blocks, cookieblocks, URL cleans)
+// tabId -> count of actions taken on this tab
 const tabActionCount = new Map();
+// third-party domains observed in this session (for popup overrides)
+const seenDomains = new Set();
+
+function safeAsync(fn) {
+  try {
+    const result = fn();
+    if (result && typeof result.then === "function") {
+      result.then(undefined, () => {});
+    }
+  } catch (_e) {
+    // Best-effort browser UI / API call.
+  }
+}
+
+function addEventListenerSafe(event, listener) {
+  if (event && typeof event.addListener === "function") {
+    event.addListener(listener);
+  }
+}
 
 function hostOf(url) {
   try {
-    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return new URL(url).hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "");
   } catch (_e) {
     return "";
   }
@@ -64,13 +103,399 @@ function isNetworkUrl(url) {
   );
 }
 
-function isLiteralIp(host) {
-  if (!host) return false;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
-  if (host.includes(":")) return true;
-  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+function normalizeHostname(raw) {
+  if (typeof raw !== "string") return "";
+  let value = raw.trim().toLowerCase();
+  if (!value) return "";
+  if (value.includes("://")) {
+    try {
+      value = new URL(value).hostname;
+    } catch (_e) {
+      return "";
+    }
+  }
+  value = value.replace(/^\*\./, "").replace(/^\.+/, "").replace(/\.+$/, "");
+  if (!value) return "";
+  if (value.startsWith("[") && value.endsWith("]")) {
+    value = value.slice(1, -1);
+  }
+  if (value.includes(":")) {
+    if (!/^[0-9a-f:.]+$/i.test(value)) return "";
+    if ((value.match(/:/g) || []).length < 2) return "";
+    return value;
+  }
+  if (value.length > 253) return "";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+    return value
+      .split(".")
+      .every((part) => Number(part) >= 0 && Number(part) <= 255)
+      ? value
+      : "";
+  }
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(
+      value
+    )
+  ) {
+    return "";
+  }
+  return value;
+}
+
+function normalizeHostList(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of value) {
+    const host = normalizeHostname(raw);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    out.push(host);
+  }
+  return out;
+}
+
+function buildConfig(base, clean) {
+  const source = base && typeof base === "object" ? base : {};
+  const patch = clean && typeof clean === "object" ? clean : {};
+  const out = { schema: CONFIG_SCHEMA };
+  for (const key of BOOLEAN_CONFIG_KEYS) {
+    if (typeof patch[key] === "boolean") {
+      out[key] = patch[key];
+    } else if (typeof source[key] === "boolean") {
+      out[key] = source[key];
+    } else {
+      out[key] = Boolean(DEFAULT_CONFIG_VALUES[key]);
+    }
+  }
+  for (const key of LIST_CONFIG_KEYS) {
+    if (Array.isArray(patch[key])) {
+      out[key] = patch[key].slice();
+    } else if (Array.isArray(source[key])) {
+      out[key] = source[key].slice();
+    } else {
+      out[key] = [];
+    }
+  }
+  return out;
+}
+
+function sanitizeConfigPatch(patch) {
+  const out = {};
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return out;
+  for (const key of BOOLEAN_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key) && typeof patch[key] === "boolean") {
+      out[key] = patch[key];
+    }
+  }
+  for (const key of LIST_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key) && Array.isArray(patch[key])) {
+      out[key] = normalizeHostList(patch[key]);
+    }
+  }
+  return out;
+}
+
+function migrateConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return buildConfig(DEFAULT_CONFIG_VALUES, {});
+  }
+  // Only whitelisted keys survive: legacy ua_global/ua_per_domain/
+  // canvas_noise_hosts and any unknown keys are stripped, schema becomes 2.
+  const clean = sanitizeConfigPatch(raw);
+  return buildConfig(DEFAULT_CONFIG_VALUES, clean);
+}
+
+function publicConfig() {
+  return buildConfig(config, {});
+}
+
+function coreConfig() {
+  return {
+    enabled: config.enabled,
+    heuristic_enabled: config.heuristic_enabled,
+    lan_guard_enabled: config.lan_guard_enabled,
+    url_cleaner_enabled: config.url_cleaner_enabled,
+    referer_trim_enabled: config.referer_trim_enabled,
+    gpc_enabled: config.gpc_enabled,
+    strict_block_learned: config.strict_block_learned,
+    allowlist_hosts: config.allowlist_hosts.slice(),
+    burn_on_close_hosts: config.burn_on_close_hosts.slice(),
+  };
+}
+
+function isHostMatchList(host, list) {
+  if (!host || !Array.isArray(list)) return false;
+  const hl = String(host)
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  if (!hl) return false;
+  return list.some((entry) => {
+    const e = String(entry || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\*\./, "")
+      .replace(/^\.+/, "")
+      .replace(/\.$/, "");
+    return e.length > 0 && (hl === e || hl.endsWith(`.${e}`));
+  });
+}
+
+function isPrivateHost(host) {
+  if (!host) return true;
+  const h = String(host)
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "localhost.localdomain") {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const o = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (o.some((n) => n > 255)) return true;
+    if (o[0] === 0 || o[0] === 10 || o[0] === 127) return true;
+    if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true;
+    if (o[0] === 169 && o[1] === 254) return true;
+    if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+    if (o[0] === 192 && o[1] === 168) return true;
+    if (o[0] === 198 && (o[1] === 18 || o[1] === 19)) return true;
+    if (o[0] >= 224) return true;
+    return false;
+  }
+  if (h.includes(":")) {
+    if (h === "::" || h === "::1") return true;
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(h);
+    if (mapped) return isPrivateHost(mapped[1]);
+    const head = h.split(":")[0] || "";
+    if (head) {
+      const first = parseInt(head, 16);
+      if (!Number.isNaN(first)) {
+        if ((first & 0xfe00) === 0xfc00) return true;
+        if ((first & 0xffc0) === 0xfe80) return true;
+        if ((first & 0xffc0) === 0xfec0) return true;
+        if ((first & 0xff00) === 0xff00) return true;
+      }
+    }
+    return false;
+  }
   return false;
+}
+
+function isPublicHttpUrl(url) {
+  if (!isHttpUrl(url)) return false;
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch (_e) {
+    return false;
+  }
+  host = host.replace(/^\[|\]$/g, "");
+  return Boolean(host) && !isPrivateHost(host);
+}
+
+function isLiteralHost(host) {
+  if (!host) return false;
+  const h = String(host)
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "localhost.localdomain") {
+    return true;
+  }
+  if (h.includes(":")) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(h)) return true;
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){1,3}$/i.test(h)) return true;
+  return false;
+}
+
+async function loadStoredConfig() {
+  let stored = null;
+  try {
+    stored = await browser.storage.local.get(["config", "heuristicSnapshot"]);
+  } catch (_e) {
+    stored = null;
+  }
+  if (stored && typeof stored === "object") {
+    storedSnapshot = stored.heuristicSnapshot || null;
+    if (storedSnapshot && storedSnapshot.domains && typeof storedSnapshot.domains === "object") {
+      for (const domain of Object.keys(storedSnapshot.domains).slice(0, MAX_KNOWN_DOMAINS)) {
+        addSeenDomain(domain);
+      }
+    }
+    const raw = stored.config;
+    const migrated = migrateConfig(raw);
+    config = migrated;
+    if (!raw || JSON.stringify(raw) !== JSON.stringify(migrated)) {
+      try {
+        await browser.storage.local.set({ config: migrated });
+      } catch (_e) {
+        // Best-effort migration persistence.
+      }
+    }
+  } else {
+    config = migrateConfig(null);
+  }
+}
+
+function beginInit() {
+  initAttempt += 1;
+  const gen = initAttempt;
+  if (initTimer !== null) {
+    clearTimeout(initTimer);
+    initTimer = null;
+  }
+  if (initResolve) {
+    const previousResolve = initResolve;
+    initResolve = null;
+    try {
+      previousResolve();
+    } catch (_e) {
+      // Ignore stale waiter resolution errors.
+    }
+  }
+  wasmReady = false;
+  wasmError = null;
+
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+  initResolve = resolveDone;
+  let closed = false;
+
+  initTimer = setTimeout(() => {
+    initTimer = null;
+    if (gen !== initAttempt || closed) return;
+    closed = true;
+    wasmReady = false;
+    wasmError = "init_timeout";
+    resolveDone();
+  }, INIT_TIMEOUT_MS);
+
+  (async () => {
+    try {
+      await configLoadedPromise;
+      await initShieldWasm();
+      if (gen !== initAttempt || closed) return;
+      const res = shieldCallSync({
+        cmd: "init",
+        config: coreConfig(),
+        snapshot: storedSnapshot || null,
+      });
+      if (gen !== initAttempt || closed) return;
+      if (res && res.ok === true) {
+        wasmReady = true;
+        wasmError = null;
+        updateLastStats(res.stats);
+      } else {
+        wasmReady = false;
+        wasmError = res && res.error ? String(res.error) : "init_failed";
+      }
+    } catch (err) {
+      if (gen === initAttempt && !closed) {
+        wasmReady = false;
+        wasmError = err && err.message ? String(err.message) : String(err);
+      }
+    } finally {
+      if (gen === initAttempt && !closed) {
+        closed = true;
+        if (initTimer !== null) {
+          clearTimeout(initTimer);
+          initTimer = null;
+        }
+        resolveDone();
+      }
+    }
+  })();
+
+  initPromise = done;
+  return done;
+}
+
+function updateLastStats(stats) {
+  if (stats && typeof stats === "object") lastStats = stats;
+}
+
+function formatStats(stats) {
+  const s = stats && typeof stats === "object" ? stats : {};
+  const blocked =
+    (Number(s.blocked_lan) || 0) +
+    (Number(s.blocked_dns_rebind) || 0) +
+    (Number(s.blocked_cname) || 0) +
+    (Number(s.blocked_trackers) || 0);
+  return {
+    blocked,
+    cookieblocked: Number(s.cookieblocked) || 0,
+    urlsCleaned: Number(s.urls_cleaned) || 0,
+    learnedTrackers: Number(s.learned_trackers) || 0,
+  };
+}
+
+function addSeenDomain(domain) {
+  if (typeof domain !== "string") return;
+  const d = domain.trim().toLowerCase().replace(/\.$/, "");
+  if (!d) return;
+  if (seenDomains.has(d)) {
+    seenDomains.delete(d);
+    seenDomains.add(d);
+    return;
+  }
+  if (seenDomains.size >= MAX_KNOWN_DOMAINS) {
+    const oldest = seenDomains.values().next().value;
+    if (oldest !== undefined) seenDomains.delete(oldest);
+  }
+  seenDomains.add(d);
+}
+
+function collectKnownDomains() {
+  const set = new Set();
+  for (const d of seenDomains) {
+    if (d) set.add(d);
+  }
+  for (const tpSet of tabThirdParties.values()) {
+    for (const d of tpSet) {
+      if (d) set.add(d);
+    }
+  }
+  const all = Array.from(set);
+  return all.length > 500 ? all.slice(all.length - 500) : all;
+}
+
+function recordThirdParty(tabId, domain) {
+  if (!domain || typeof domain !== "string") return;
+  const d = domain.trim().toLowerCase().replace(/\.$/, "");
+  if (!d) return;
+  addSeenDomain(d);
+  if (typeof tabId !== "number" || tabId < 0) return;
+  let set = tabThirdParties.get(tabId);
+  if (!set) {
+    set = new Set();
+    tabThirdParties.set(tabId, set);
+  }
+  set.add(d);
+}
+
+function getInitiatorUrl(details) {
+  const originUrl = typeof details.originUrl === "string" ? details.originUrl : "";
+  const documentUrl = typeof details.documentUrl === "string" ? details.documentUrl : "";
+  if (details.type === "main_frame") {
+    return originUrl || documentUrl || "";
+  }
+  if (originUrl) return originUrl;
+  const tabId = details.tabId;
+  if (typeof tabId === "number" && tabId >= 0) {
+    const tabUrl = tabUrls.get(tabId);
+    if (tabUrl) return tabUrl;
+  }
+  return "";
 }
 
 function dnsCacheGet(host) {
@@ -85,67 +510,176 @@ function dnsCacheGet(host) {
   return entry;
 }
 
-function dnsCacheSet(host, ips, cname) {
+function dnsCacheSet(host, entry) {
+  if (dnsCache.has(host)) dnsCache.delete(host);
   if (dnsCache.size >= DNS_MAX_ENTRIES) {
     const oldest = dnsCache.keys().next().value;
     if (oldest !== undefined) dnsCache.delete(oldest);
   }
-  dnsCache.set(host, {
-    ips: Array.isArray(ips) ? ips : [],
-    cname: cname || null,
-    expiresAt: Date.now() + DNS_TTL_MS,
+  dnsCache.set(host, entry);
+}
+
+function resolveDnsSingleFlight(host) {
+  const existing = dnsInflight.get(host);
+  if (existing) return existing;
+
+  const task = (async () => {
+    let info;
+    let ttl = DNS_SUCCESS_TTL_MS;
+    try {
+      const res = await browser.dns.resolve(host, ["canonical_name"]);
+      const ips =
+        Array.isArray(res && res.addresses) && res.addresses
+          ? res.addresses.filter((addr) => typeof addr === "string")
+          : [];
+      const cname =
+        res && typeof res.canonicalName === "string" && res.canonicalName
+          ? res.canonicalName
+          : null;
+      const negative = ips.length === 0 && !cname;
+      info = { ips, cname, negative };
+      if (negative) ttl = DNS_NEGATIVE_TTL_MS;
+    } catch (_e) {
+      info = { ips: [], cname: null, negative: true };
+      ttl = DNS_NEGATIVE_TTL_MS;
+    }
+    dnsCacheSet(host, {
+      ips: info.ips,
+      cname: info.cname,
+      negative: info.negative,
+      expiresAt: Date.now() + ttl,
+    });
+    return info;
+  })();
+
+  const tracked = task.finally(() => {
+    if (dnsInflight.get(host) === tracked) dnsInflight.delete(host);
+  });
+  dnsInflight.set(host, tracked);
+  return tracked;
+}
+
+function waitForDns(host, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true, info: null });
+    }, timeoutMs);
+    resolveDnsSingleFlight(host).then(
+      (info) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ timedOut: false, info });
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          timedOut: false,
+          info: { ips: [], cname: null, negative: true },
+        });
+      }
+    );
   });
 }
 
-async function resolveDnsCached(host) {
-  const cached = dnsCacheGet(host);
-  if (cached) return cached;
-
-  try {
-    const res = await browser.dns.resolve(host, ["canonical_name"]);
-    const ips = Array.isArray(res?.addresses) ? res.addresses : [];
-    const cname = res?.canonicalName || null;
-    dnsCacheSet(host, ips, cname);
-    return { ips, cname };
-  } catch (_e) {
-    dnsCache.set(host, { ips: [], cname: null, expiresAt: Date.now() + 15000 });
-    return { ips: [], cname: null };
+function shouldRunDnsGuard(details, initiatorUrl) {
+  if (!config.enabled || !config.lan_guard_enabled) return false;
+  if (!initiatorUrl || !isPublicHttpUrl(initiatorUrl)) return false;
+  const targetHost = hostOf(details.url);
+  if (!targetHost || isLiteralHost(targetHost)) return false;
+  const initiatorHost = hostOf(initiatorUrl);
+  if (!initiatorHost) return false;
+  if (isHostMatchList(initiatorHost, config.allowlist_hosts)) return false;
+  if (details.type === "main_frame" && isHostMatchList(targetHost, config.allowlist_hosts)) {
+    return false;
   }
+  return true;
 }
 
-function recordThirdParty(tabId, domain) {
-  if (tabId < 0 || !domain) return;
-  let set = tabThirdParties.get(tabId);
-  if (!set) {
-    set = new Set();
-    tabThirdParties.set(tabId, set);
-  }
-  set.add(domain);
-}
-
-function isHostMatchList(host, list) {
-  if (!host || !Array.isArray(list)) return false;
-  const hl = host.toLowerCase();
-  return list.some((entry) => {
-    const e = String(entry || "").trim().toLowerCase();
-    return e && (hl === e || hl.endsWith(`.${e}`));
+function applyDnsGuard(details, initiatorUrl, info) {
+  const res = shieldCallSync({
+    cmd: "on_dns_resolved",
+    url: details.url,
+    initiator_url: initiatorUrl,
+    resolved_ips: Array.isArray(info && info.ips) ? info.ips : [],
+    cname: info && info.cname ? info.cname : null,
+    persist: false,
+    now_ms: Date.now(),
   });
+  if (!res || res.ok !== true) return {};
+  if (res.stats) updateLastStats(res.stats);
+  if (res.promoted === true) persistSnapshot();
+  const dec = res.before_request;
+  if (!dec) return {};
+  if (dec.third_party_domain) {
+    recordThirdParty(details.tabId, dec.third_party_domain);
+  }
+  if (dec.cancel) {
+    bumpTabBadge(details.tabId);
+    return { cancel: true };
+  }
+  return {};
+}
+
+async function persistSnapshot() {
+  if (!wasmReady) return;
+  if (persistInFlight) {
+    persistQueued = true;
+    return persistInFlight;
+  }
+  const run = async () => {
+    if (!wasmReady) return;
+    try {
+      const res = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
+      if (res && res.ok === true && res.snapshot) {
+        if (res.stats) updateLastStats(res.stats);
+        storedSnapshot = res.snapshot;
+        try {
+          await browser.storage.local.set({ heuristicSnapshot: res.snapshot });
+        } catch (_e) {
+          // Best-effort snapshot persistence.
+        }
+      }
+    } catch (_e) {
+      // Best-effort snapshot persistence.
+    }
+  };
+  persistInFlight = run().finally(() => {
+    persistInFlight = null;
+    if (persistQueued) {
+      persistQueued = false;
+      persistSnapshot();
+    }
+  });
+  return persistInFlight;
 }
 
 function refreshTabBadge(tabId, urlOverride) {
   if (typeof tabId !== "number" || tabId < 0) return;
+  if (!browser.browserAction) return;
   const url = urlOverride || tabUrls.get(tabId) || "";
-  const host = hostOf(url);
+  const host = isHttpUrl(url) ? hostOf(url) : "";
   const paused = !config.enabled || isHostMatchList(host, config.allowlist_hosts);
   if (paused) {
-    browser.browserAction.setBadgeText({ tabId, text: "OFF" }).catch(() => {});
-    browser.browserAction.setBadgeBackgroundColor({ tabId, color: "#64748b" }).catch(() => {});
+    safeAsync(() => browser.browserAction.setBadgeText({ tabId, text: "OFF" }));
+    safeAsync(() =>
+      browser.browserAction.setBadgeBackgroundColor({ tabId, color: "#64748b" })
+    );
     return;
   }
   const count = tabActionCount.get(tabId) || 0;
-  browser.browserAction.setBadgeText({ tabId, text: count > 0 ? String(count) : "" }).catch(() => {});
+  safeAsync(() =>
+    browser.browserAction.setBadgeText({ tabId, text: count > 0 ? String(count) : "" })
+  );
   if (count > 0) {
-    browser.browserAction.setBadgeBackgroundColor({ tabId, color: "#2563eb" }).catch(() => {});
+    safeAsync(() =>
+      browser.browserAction.setBadgeBackgroundColor({ tabId, color: "#2563eb" })
+    );
   }
 }
 
@@ -156,46 +690,48 @@ function bumpTabBadge(tabId, delta = 1) {
   refreshTabBadge(tabId);
 }
 
-async function refreshActiveTabBadge() {
+async function refreshAllBadges() {
+  let tabs = [];
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab && typeof tab.id === "number") {
-      refreshTabBadge(tab.id, tab.url || "");
-    }
-  } catch (_e) {}
-}
-
-function schedulePersistState() {
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    if (!wasmReady) return;
-    const res = shieldCallSync({ cmd: "export_state" });
-    if (res && res.ok && res.snapshot) {
-      browser.storage.local.set({ heuristicSnapshot: res.snapshot }).catch(() => {});
-    }
-  }, 5000);
-}
-
-async function persistConfig() {
-  if (wasmReady) {
-    shieldCallSync({ cmd: "update_config", config });
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    tabs = [];
   }
-  await browser.storage.local.set({ config });
-  await syncDynamicContentScripts();
-  await refreshActiveTabBadge();
+  if (!Array.isArray(tabs)) return;
+  for (const tab of tabs) {
+    if (!tab || typeof tab.id !== "number" || tab.id < 0) continue;
+    const url = typeof tab.url === "string" ? tab.url : tabUrls.get(tab.id) || "";
+    if (isHttpUrl(url)) {
+      tabUrls.set(tab.id, url);
+      tabHosts.set(tab.id, hostOf(url));
+    }
+    refreshTabBadge(tab.id, url);
+  }
+}
+
+async function saveConfig() {
+  if (wasmReady) {
+    const res = shieldCallSync({ cmd: "update_config", config: coreConfig() });
+    if (res && res.ok === true) updateLastStats(res.stats);
+  }
+  await browser.storage.local.set({ config: publicConfig() });
+  await refreshAllBadges();
 }
 
 function applyHeaderMutations(headers, mutations) {
-  if (!Array.isArray(mutations) || mutations.length === 0) return headers;
-  let out = headers.slice();
+  const source = Array.isArray(headers) ? headers : [];
+  if (!Array.isArray(mutations) || mutations.length === 0) return source.slice();
+  let out = source.slice();
   for (const m of mutations) {
+    if (!m || typeof m !== "object") continue;
     const nameLower = String(m.name || "").toLowerCase();
     if (!nameLower) continue;
     if (m.value === null || m.value === undefined) {
-      out = out.filter((h) => h.name.toLowerCase() !== nameLower);
+      out = out.filter((h) => String((h && h.name) || "").toLowerCase() !== nameLower);
     } else {
-      const idx = out.findIndex((h) => h.name.toLowerCase() === nameLower);
+      const idx = out.findIndex(
+        (h) => String((h && h.name) || "").toLowerCase() === nameLower
+      );
       if (idx >= 0) {
         out[idx] = { name: out[idx].name, value: m.value };
       } else {
@@ -206,398 +742,211 @@ function applyHeaderMutations(headers, mutations) {
   return out;
 }
 
-function getOriginUrl(details) {
-  if (details.originUrl && isHttpUrl(details.originUrl)) return details.originUrl;
-  if (details.documentUrl && isHttpUrl(details.documentUrl)) return details.documentUrl;
-  if (details.tabId >= 0 && tabUrls.has(details.tabId)) return tabUrls.get(details.tabId);
-  return "";
+function hasHeader(headers, nameLower) {
+  return (
+    Array.isArray(headers) &&
+    headers.some((h) => h && String(h.name || "").toLowerCase() === nameLower)
+  );
 }
 
-function buildInjectedScriptCode(payload) {
-  return `(() => {
-    const cfg = ${JSON.stringify(payload)};
-    const host = (location.hostname || "").toLowerCase().replace(/^\\[|\\]$/g, "");
-    const matchHost = (list) =>
-      Array.isArray(list) && list.some((e) => {
-        const clean = String(e || "").trim().toLowerCase();
-        return clean && (host === clean || host.endsWith("." + clean));
-      });
-    if (matchHost(cfg.allowlist)) return;
-
-    let uaProf = null;
-    if (cfg.uaPerDomain && host) {
-      if (cfg.uaPerDomain[host]) {
-        uaProf = cfg.uaPerDomain[host];
-      } else {
-        for (const [k, v] of Object.entries(cfg.uaPerDomain)) {
-          if (host.endsWith("." + k.toLowerCase())) {
-            uaProf = v;
-            break;
-          }
-        }
-      }
-    }
-    if (!uaProf && cfg.uaGlobal) {
-      uaProf = cfg.uaGlobal;
-    }
-
-    if (uaProf && uaProf.userAgent) {
-      const ua = uaProf.userAgent;
-      const pl = uaProf.platform || "";
-      const nav = window.wrappedJSObject.navigator;
-      try {
-        Object.defineProperty(nav, "userAgent", {
-          get: exportFunction(() => ua, window),
-          configurable: true,
-        });
-      } catch (_e) {}
-      if (pl) {
-        try {
-          Object.defineProperty(nav, "platform", {
-            get: exportFunction(() => pl, window),
-            configurable: true,
-          });
-        } catch (_e) {}
-      }
-    }
-
-    if (cfg.canvasSeed && matchHost(cfg.canvasHosts)) {
-      const seed = cfg.canvasSeed >>> 0;
-      const perturb = (pixels) => {
-        const data = pixels.data;
-        const len = data.length;
-        for (let i = 0; i < len; i += 4) {
-          // Deterministic per-session, per-pixel subtle LSB tweak on RGB only
-          const h = Math.imul((i >> 2) ^ seed, 0x45d9f3b) >>> 0;
-          if ((h & 0x1f) === 0) {
-            data[i] = data[i] ^ 1;
-          }
-        }
-        return pixels;
-      };
-      const origGetImageData = window.CanvasRenderingContext2D.prototype.getImageData;
-      const pageOrigGetImageData = window.wrappedJSObject.CanvasRenderingContext2D.prototype.getImageData;
-      const origGetContext = window.HTMLCanvasElement.prototype.getContext;
-      const origToDataURL = window.HTMLCanvasElement.prototype.toDataURL;
-      const origPutImageData = window.CanvasRenderingContext2D.prototype.putImageData;
-      const origDrawImage = window.CanvasRenderingContext2D.prototype.drawImage;
-      try {
-        window.wrappedJSObject.CanvasRenderingContext2D.prototype.getImageData = exportFunction(
-          function(sx, sy, sw, sh, settings) {
-            const img = settings !== undefined
-              ? pageOrigGetImageData.call(this, sx, sy, sw, sh, settings)
-              : pageOrigGetImageData.call(this, sx, sy, sw, sh);
-            return perturb(img);
-          },
-          window
-        );
-      } catch (_e) {}
-      try {
-        window.wrappedJSObject.HTMLCanvasElement.prototype.toDataURL = exportFunction(
-          function(type, quality) {
-            try {
-              const w = this.width;
-              const h = this.height;
-              if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-                const ctx = origGetContext.call(this, "2d");
-                if (ctx) {
-                  const clone = document.createElement("canvas");
-                  clone.width = w;
-                  clone.height = h;
-                  const cctx = origGetContext.call(clone, "2d");
-                  origDrawImage.call(cctx, this, 0, 0);
-                  const img = perturb(origGetImageData.call(cctx, 0, 0, w, h));
-                  origPutImageData.call(cctx, img, 0, 0);
-                  return quality !== undefined
-                    ? origToDataURL.call(clone, type, quality)
-                    : type !== undefined
-                      ? origToDataURL.call(clone, type)
-                      : origToDataURL.call(clone);
-                }
-              }
-            } catch (_e) {}
-            return quality !== undefined
-              ? origToDataURL.call(this, type, quality)
-              : type !== undefined
-                ? origToDataURL.call(this, type)
-                : origToDataURL.call(this);
-          },
-          window
-        );
-      } catch (_e) {}
-    }
-  })();`;
+function mutationRemovesHeader(mutations, nameLower) {
+  return (
+    Array.isArray(mutations) &&
+    mutations.some(
+      (m) =>
+        m &&
+        String(m.name || "").toLowerCase() === nameLower &&
+        (m.value === null || m.value === undefined)
+    )
+  );
 }
 
-async function syncDynamicContentScripts() {
-  const prev = registeredContentScripts;
-  registeredContentScripts = [];
-  for (const handle of prev) {
-    try {
-      await handle.unregister();
-    } catch (_e) {}
-  }
-
-  if (!wasmReady || !config.enabled || !browser.contentScripts?.register) {
-    return;
-  }
-
-  const st = shieldCallSync({ cmd: "get_state", page_url: "", third_party_domains: [] });
-  const profileMap = new Map();
-  for (const p of st?.ua_profiles || []) {
-    if (p.id && p.id !== "default" && p.user_agent) {
-      profileMap.set(p.id, { userAgent: p.user_agent, platform: p.platform || "" });
-    }
-  }
-
-  const uaGlobalObj = config.ua_global && config.ua_global !== "default"
-    ? profileMap.get(config.ua_global) || null
-    : null;
-
-  const uaPerDomainObj = {};
-  const hostSet = new Set();
-  for (const [rawHost, pid] of Object.entries(config.ua_per_domain || {})) {
-    const h = String(rawHost || "").trim().toLowerCase();
-    if (!h) continue;
-    const prof = profileMap.get(pid) || null;
-    if (prof) {
-      uaPerDomainObj[h] = prof;
-      hostSet.add(h);
-    } else if (pid === "default") {
-      // Explicit opt-out when ua_global is set
-      uaPerDomainObj[h] = { userAgent: "", platform: "" };
-    }
-  }
-
-  const canvasHosts = (Array.isArray(config.canvas_noise_hosts) ? config.canvas_noise_hosts : [])
-    .map((h) => String(h || "").trim().toLowerCase())
-    .filter(Boolean);
-  for (const h of canvasHosts) {
-    hostSet.add(h);
-  }
-
-  let matches = [];
-  if (uaGlobalObj) {
-    matches = ["http://*/*", "https://*/*"];
-  } else if (hostSet.size > 0) {
-    for (const h of hostSet) {
-      matches.push(`*://${h}/*`);
-      matches.push(`*://*.${h}/*`);
-    }
-  } else {
-    // Zero content scripts registered under default settings!
-    return;
-  }
-
-  const payload = {
-    allowlist: config.allowlist_hosts || [],
-    uaGlobal: uaGlobalObj,
-    uaPerDomain: uaPerDomainObj,
-    canvasHosts,
-    canvasSeed: canvasHosts.length > 0 ? sessionCanvasSeed : 0,
-  };
-
-  try {
-    const handle = await browser.contentScripts.register({
-      matches,
-      js: [{ code: buildInjectedScriptCode(payload) }],
-      runAt: "document_start",
-      allFrames: false,
-    });
-    registeredContentScripts.push(handle);
-  } catch (_e) {}
+function recordMainFrameNavigation(details) {
+  if (details.type !== "main_frame") return;
+  if (typeof details.tabId !== "number" || details.tabId < 0) return;
+  tabUrls.set(details.tabId, details.url);
+  tabHosts.set(details.tabId, hostOf(details.url));
+  tabThirdParties.delete(details.tabId);
+  tabActionCount.set(details.tabId, 0);
+  refreshTabBadge(details.tabId, details.url);
 }
 
 function handleBeforeRequest(details) {
   if (!isNetworkUrl(details.url)) return {};
+  if (details.type === "main_frame") recordMainFrameNavigation(details);
   if (!wasmReady) {
-    if (wasmError) return {};
-    return bootstrapPromise.then(() => handleBeforeRequest(details));
+    if (wasmError || !initPromise) return {};
+    return initPromise.then(
+      () => (wasmReady ? handleBeforeRequestReady(details) : {}),
+      () => ({})
+    );
   }
+  return handleBeforeRequestReady(details);
+}
 
+function handleBeforeRequestReady(details) {
   const isMain = details.type === "main_frame";
-
-  if (isMain && details.tabId >= 0) {
-    tabUrls.set(details.tabId, details.url);
-    tabHosts.set(details.tabId, hostOf(details.url));
-    tabThirdParties.delete(details.tabId);
-    tabActionCount.set(details.tabId, 0);
-    refreshTabBadge(details.tabId, details.url);
-  }
-
-  const originUrl = isMain ? details.url : getOriginUrl(details);
+  const initiatorUrl = getInitiatorUrl(details);
   const res = shieldCallSync({
     cmd: "on_before_request",
     url: details.url,
-    origin_url: originUrl,
+    initiator_url: initiatorUrl,
     is_main_frame: isMain,
     now_ms: Date.now(),
   });
-  if (!res || !res.ok || !res.before_request) return {};
-
+  if (!res || res.ok !== true) return {};
+  if (res.stats) updateLastStats(res.stats);
+  if (res.promoted === true) persistSnapshot();
   const dec = res.before_request;
-  if (dec.third_party_domain) {
-    recordThirdParty(details.tabId, dec.third_party_domain);
-  }
-  if (dec.cancel) {
-    bumpTabBadge(details.tabId);
-    return { cancel: true };
-  }
-  if (dec.redirect_url && dec.redirect_url !== details.url) {
-    if (isMain && details.tabId >= 0) {
-      tabUrls.set(details.tabId, dec.redirect_url);
-      tabHosts.set(details.tabId, hostOf(dec.redirect_url));
+  if (dec) {
+    if (dec.third_party_domain) {
+      recordThirdParty(details.tabId, dec.third_party_domain);
     }
-    bumpTabBadge(details.tabId);
-    return { redirectUrl: dec.redirect_url };
-  }
-
-  // Subresource DNS-rebinding & CNAME cloaking check via cached browser.dns.resolve
-  // (including same-origin DNS rebinding!)
-  if (
-    !isMain &&
-    config.enabled &&
-    config.lan_guard_enabled &&
-    originUrl &&
-    isHttpUrl(originUrl)
-  ) {
-    const targetHost = hostOf(details.url);
-    const originHost = hostOf(originUrl);
-    if (targetHost && originHost && !isLiteralIp(targetHost) && !isLiteralIp(originHost)) {
-      const cached = dnsCacheGet(targetHost);
-      if (cached) {
-        const dnsRes = shieldCallSync({
-          cmd: "on_dns_resolved",
-          url: details.url,
-          origin_url: originUrl,
-          resolved_ips: cached.ips,
-          cname: cached.cname,
-          now_ms: Date.now(),
-        });
-        if (dnsRes?.before_request?.cancel) {
-          bumpTabBadge(details.tabId);
-          schedulePersistState();
-          return { cancel: true };
-        }
-      } else {
-        return Promise.race([
-          resolveDnsCached(targetHost).then((info) => {
-            const dnsRes = shieldCallSync({
-              cmd: "on_dns_resolved",
-              url: details.url,
-              origin_url: originUrl,
-              resolved_ips: info.ips,
-              cname: info.cname,
-              now_ms: Date.now(),
-            });
-            if (dnsRes?.before_request?.cancel) {
-              bumpTabBadge(details.tabId);
-              schedulePersistState();
-              return { cancel: true };
-            }
-            return {};
-          }),
-          new Promise((resolve) => setTimeout(() => resolve({}), DNS_TIMEOUT_MS)),
-        ]);
+    if (dec.cancel) {
+      bumpTabBadge(details.tabId);
+      return { cancel: true };
+    }
+    if (dec.redirect_url && dec.redirect_url !== details.url) {
+      if (isMain && typeof details.tabId === "number" && details.tabId >= 0) {
+        tabUrls.set(details.tabId, dec.redirect_url);
+        tabHosts.set(details.tabId, hostOf(dec.redirect_url));
       }
+      bumpTabBadge(details.tabId);
+      return { redirectUrl: dec.redirect_url };
     }
   }
 
+  if (shouldRunDnsGuard(details, initiatorUrl)) {
+    const targetHost = hostOf(details.url);
+    const cached = dnsCacheGet(targetHost);
+    if (cached) {
+      return applyDnsGuard(details, initiatorUrl, cached);
+    }
+    return waitForDns(targetHost, DNS_TIMEOUT_MS).then((outcome) => {
+      if (outcome.timedOut || !outcome.info) return {};
+      if (!config.enabled || !config.lan_guard_enabled) return {};
+      return applyDnsGuard(details, initiatorUrl, outcome.info);
+    });
+  }
   return {};
 }
 
 function handleBeforeSendHeaders(details) {
   if (!isHttpUrl(details.url)) return {};
   if (!wasmReady) {
-    if (wasmError) return {};
-    return bootstrapPromise.then(() => handleBeforeSendHeaders(details));
+    if (wasmError || !initPromise) return {};
+    return initPromise.then(
+      () => (wasmReady ? handleBeforeSendHeadersReady(details) : {}),
+      () => ({})
+    );
   }
+  return handleBeforeSendHeadersReady(details);
+}
 
-  const isMain = details.type === "main_frame";
-  const originUrl = isMain ? details.url : getOriginUrl(details);
-  const headers = (details.requestHeaders || []).map((h) => ({
-    name: h.name,
-    value: typeof h.value === "string" ? h.value : "",
+function handleBeforeSendHeadersReady(details) {
+  const requestHeaders = Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
+  const headers = requestHeaders.map((h) => ({
+    name: String((h && h.name) || ""),
+    value: typeof (h && h.value) === "string" ? h.value : "",
   }));
-
   const res = shieldCallSync({
     cmd: "on_before_send_headers",
     url: details.url,
-    origin_url: originUrl,
+    initiator_url: getInitiatorUrl(details),
     headers,
     now_ms: Date.now(),
   });
-  if (!res || !res.ok || !res.header_decision) return {};
-
+  if (!res || res.ok !== true) return {};
+  if (res.stats) updateLastStats(res.stats);
+  if (res.promoted === true) persistSnapshot();
   const hd = res.header_decision;
+  if (!hd) return {};
   if (hd.third_party_domain) {
     recordThirdParty(details.tabId, hd.third_party_domain);
   }
-  if (hd.stripped_cookies) {
+  if (hd.promoted_state) persistSnapshot();
+  const mutations = Array.isArray(hd.mutations) ? hd.mutations : [];
+  if (
+    hd.stripped_cookies === true &&
+    hasHeader(requestHeaders, "cookie") &&
+    mutationRemovesHeader(mutations, "cookie")
+  ) {
     bumpTabBadge(details.tabId);
   }
-  if (hd.promoted_state) {
-    schedulePersistState();
-  }
-  if (!hd.mutations || hd.mutations.length === 0) return {};
-
-  return {
-    requestHeaders: applyHeaderMutations(details.requestHeaders || [], hd.mutations),
-  };
+  if (mutations.length === 0) return {};
+  return { requestHeaders: applyHeaderMutations(requestHeaders, mutations) };
 }
 
 function handleHeadersReceived(details) {
   if (!isHttpUrl(details.url) || details.type === "main_frame") return {};
   if (!wasmReady) {
-    if (wasmError) return {};
-    return bootstrapPromise.then(() => handleHeadersReceived(details));
+    if (wasmError || !initPromise) return {};
+    return initPromise.then(
+      () => (wasmReady ? handleHeadersReceivedReady(details) : {}),
+      () => ({})
+    );
   }
+  return handleHeadersReceivedReady(details);
+}
 
-  const originUrl = getOriginUrl(details);
-  const headers = (details.responseHeaders || [])
-    .filter((h) => {
-      const nl = h.name.toLowerCase();
-      return nl === "set-cookie" || nl === "etag";
-    })
-    .map((h) => ({
-      name: h.name,
-      value: typeof h.value === "string" ? h.value : "",
-    }));
-
+function handleHeadersReceivedReady(details) {
+  const responseHeaders = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
+  const headers = [];
+  for (const h of responseHeaders) {
+    if (!h) continue;
+    const nl = String(h.name || "").toLowerCase();
+    if (nl === "set-cookie" || nl === "etag") {
+      headers.push({
+        name: String(h.name || ""),
+        value: typeof h.value === "string" ? h.value : "",
+      });
+    }
+  }
   if (headers.length === 0) return {};
-
   const res = shieldCallSync({
     cmd: "on_headers_received",
     url: details.url,
-    origin_url: originUrl,
+    initiator_url: getInitiatorUrl(details),
     headers,
     now_ms: Date.now(),
   });
-  if (!res || !res.ok || !res.header_decision) return {};
-
+  if (!res || res.ok !== true) return {};
+  if (res.stats) updateLastStats(res.stats);
+  if (res.promoted === true) persistSnapshot();
   const hd = res.header_decision;
-  if (hd.stripped_cookies) {
+  if (!hd) return {};
+  if (hd.third_party_domain) {
+    recordThirdParty(details.tabId, hd.third_party_domain);
+  }
+  if (hd.promoted_state) persistSnapshot();
+  const mutations = Array.isArray(hd.mutations) ? hd.mutations : [];
+  if (
+    hd.stripped_cookies === true &&
+    hasHeader(responseHeaders, "set-cookie") &&
+    mutationRemovesHeader(mutations, "set-cookie")
+  ) {
     bumpTabBadge(details.tabId);
   }
-  if (hd.promoted_state) {
-    schedulePersistState();
-  }
-  if (!hd.mutations || hd.mutations.length === 0) return {};
-
-  return {
-    responseHeaders: applyHeaderMutations(details.responseHeaders || [], hd.mutations),
-  };
+  if (mutations.length === 0) return {};
+  return { responseHeaders: applyHeaderMutations(responseHeaders, mutations) };
 }
 
 async function copyTextToClipboard(text) {
   if (!text) return false;
   try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch (_e) {}
+  } catch (_e) {
+    // Fall back to execCommand below.
+  }
   try {
+    if (typeof document === "undefined" || !document || !document.body) return false;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -605,41 +954,362 @@ async function copyTextToClipboard(text) {
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand("copy");
+    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
     document.body.removeChild(ta);
-    return ok;
+    return Boolean(ok);
   } catch (_e) {
     return false;
   }
 }
 
-async function clearCacheAndReload() {
-  await browser.browsingData.remove({ since: 0 }, { cache: true });
-  const [active] = await browser.tabs.query({ active: true, currentWindow: true });
-  if (active && typeof active.id === "number") {
-    await browser.tabs.reload(active.id, { bypassCache: true }).catch(() => {});
+async function handleContextMenuClick(info, tab) {
+  if (!info || info.menuItemId !== "zen-shield-copy-clean-url") return;
+  const raw = info.linkUrl || info.pageUrl || (tab && tab.url) || "";
+  if (!raw || !isHttpUrl(raw)) return;
+  if (!wasmReady) {
+    if (wasmError || !initPromise) return;
+    try {
+      await initPromise;
+    } catch (_e) {
+      return;
+    }
+    if (!wasmReady) return;
   }
-  return { ok: true };
-}
-
-async function wipeOriginData(host) {
-  if (!host) return { ok: false };
-  await browser.browsingData.remove(
-    { hostnames: [host] },
-    { cookies: true, indexedDB: true, localStorage: true, serviceWorkers: true }
-  );
-  return { ok: true };
+  let cleaned = raw;
+  const res = shieldCallSync({ cmd: "clean_url", url: raw });
+  if (res && res.ok === true && typeof res.cleaned_url === "string" && res.cleaned_url) {
+    cleaned = res.cleaned_url;
+  }
+  await copyTextToClipboard(cleaned);
 }
 
 async function setupContextMenus() {
+  if (!browser.contextMenus) return;
   try {
     await browser.contextMenus.removeAll();
-    browser.contextMenus.create({
+  } catch (_e) {
+    // Ignore menu reset errors.
+  }
+  try {
+    await browser.contextMenus.create({
       id: "zen-shield-copy-clean-url",
       title: "Copy Clean URL (zen-shield)",
       contexts: ["link", "page"],
     });
-  } catch (_e) {}
+  } catch (_e) {
+    // Ignore menu creation errors.
+  }
+}
+
+function formatHostForOrigin(host) {
+  return host.includes(":") ? `[${host}]` : host;
+}
+
+async function wipeOriginData(host) {
+  const formatted = formatHostForOrigin(host);
+  const dataTypes = {
+    cookies: true,
+    localStorage: true,
+    indexedDB: true,
+    serviceWorkers: true,
+    cacheStorage: true,
+  };
+  const origins = [`http://${formatted}`, `https://${formatted}`];
+  await Promise.all(
+    origins.map((origin) => browser.browsingData.remove({ origins: [origin] }, dataTypes))
+  );
+}
+
+async function clearCacheAndReload() {
+  await browser.browsingData.remove({ since: 0 }, { cache: true });
+  let active = null;
+  try {
+    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+    if (Array.isArray(tabs) && tabs.length > 0) active = tabs[0];
+  } catch (_e) {
+    active = null;
+  }
+  if (active && typeof active.id === "number" && isHttpUrl(active.url)) {
+    await browser.tabs.reload(active.id, { bypassCache: true });
+  }
+}
+
+function okEnvelope(data) {
+  return { ok: true, data };
+}
+
+function errorEnvelope(code, message) {
+  return { ok: false, error: { code: String(code), message: String(message) } };
+}
+
+function mapDomainStatuses(res) {
+  const statuses = Array.isArray(res && res.domain_statuses) ? res.domain_statuses : [];
+  const out = [];
+  const dedupe = new Set();
+  for (const st of statuses) {
+    if (!st || typeof st !== "object") continue;
+    const domain = typeof st.domain === "string" ? st.domain.trim().toLowerCase() : "";
+    if (!domain || dedupe.has(domain)) continue;
+    const overrideRaw =
+      st.user_override != null
+        ? st.user_override
+        : st.override_state != null
+          ? st.override_state
+          : null;
+    let state = "auto";
+    if (
+      typeof overrideRaw === "string" &&
+      (overrideRaw === "block" || overrideRaw === "cookieblock" || overrideRaw === "allow")
+    ) {
+      state = overrideRaw;
+    } else if (st.effective_state === "block" || st.effective_state === "cookieblock") {
+      state = st.effective_state;
+    }
+    const rawSeen = st.seen_sites != null ? st.seen_sites : st.seenSites;
+    const seenSites = Number.isFinite(Number(rawSeen))
+      ? Math.max(0, Math.trunc(Number(rawSeen)))
+      : 0;
+    if (seenSites === 0 && state === "auto") continue;
+    dedupe.add(domain);
+    out.push({ domain, state, seenSites });
+  }
+  return out;
+}
+
+function getDomainsFromCore() {
+  if (!wasmReady) return [];
+  const res = shieldCallSync({
+    cmd: "get_state",
+    page_url: "",
+    third_party_domains: collectKnownDomains(),
+    now_ms: Date.now(),
+  });
+  if (!res || res.ok !== true) return [];
+  if (res.stats) updateLastStats(res.stats);
+  return mapDomainStatuses(res);
+}
+
+async function buildState() {
+  let tab = null;
+  try {
+    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+    if (Array.isArray(tabs) && tabs.length > 0) tab = tabs[0];
+  } catch (_e) {
+    tab = null;
+  }
+  const tabId = tab && typeof tab.id === "number" ? tab.id : -1;
+  let rawUrl = tab && typeof tab.url === "string" && tab.url ? tab.url : "";
+  if (!rawUrl && tabId >= 0) rawUrl = tabUrls.get(tabId) || "";
+  const isHttp = isHttpUrl(rawUrl);
+  const host = isHttp ? hostOf(rawUrl) : "";
+
+  let coreState = null;
+  if (wasmReady) {
+    const res = shieldCallSync({
+      cmd: "get_state",
+      page_url: isHttp ? rawUrl : "",
+      third_party_domains: collectKnownDomains(),
+      now_ms: Date.now(),
+    });
+    if (res && res.ok === true) {
+      coreState = res;
+      if (res.stats) updateLastStats(res.stats);
+    }
+  }
+  const statsSource = (coreState && coreState.stats) || lastStats || {};
+  return {
+    ready: wasmReady === true,
+    error: wasmReady ? null : wasmError || null,
+    host,
+    isHttp,
+    paused: Boolean(host && isHostMatchList(host, config.allowlist_hosts)),
+    burnOnClose: Boolean(host && isHostMatchList(host, config.burn_on_close_hosts)),
+    config: publicConfig(),
+    stats: formatStats(statsSource),
+    domains: coreState ? mapDomainStatuses(coreState) : [],
+  };
+}
+
+async function handleUpdateConfig(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return errorEnvelope("invalid_config", "patch must be an object");
+  }
+  const clean = sanitizeConfigPatch(patch);
+  const next = buildConfig(config, clean);
+  if (JSON.stringify(next) !== JSON.stringify(config)) {
+    const previous = config;
+    config = next;
+    try {
+      await saveConfig();
+    } catch (_e) {
+      config = previous;
+      if (wasmReady) {
+        try {
+          shieldCallSync({ cmd: "update_config", config: coreConfig() });
+        } catch (_err) {
+          // Ignore rollback sync failure.
+        }
+      }
+      return errorEnvelope("config_failed", "Failed to save configuration");
+    }
+  }
+  return okEnvelope({ config: publicConfig() });
+}
+
+async function handleSiteAction(msg) {
+  const action = typeof msg.action === "string" ? msg.action : "";
+  if (action === "clearCache") {
+    try {
+      await clearCacheAndReload();
+      return okEnvelope({ ok: true });
+    } catch (err) {
+      return errorEnvelope(
+        "clear_failed",
+        err && err.message ? String(err.message) : "Failed to clear cache"
+      );
+    }
+  }
+  if (action !== "pause" && action !== "resume" && action !== "wipe") {
+    return errorEnvelope("site_failed", "Unknown site action");
+  }
+  const host = normalizeHostname(msg.host);
+  if (!host) return errorEnvelope("invalid_host", "A valid host is required");
+
+  if (action === "pause") {
+    const list = normalizeHostList([...config.allowlist_hosts, host]);
+    const next = buildConfig(config, { allowlist_hosts: list });
+    if (JSON.stringify(next) !== JSON.stringify(config)) {
+      const previous = config;
+      config = next;
+      try {
+        await saveConfig();
+      } catch (_e) {
+        config = previous;
+        return errorEnvelope("config_failed", "Failed to save configuration");
+      }
+    }
+    return okEnvelope({ ok: true });
+  }
+
+  if (action === "resume") {
+    const list = config.allowlist_hosts.filter(
+      (entry) => !(entry === host || host.endsWith(`.${entry}`))
+    );
+    const next = buildConfig(config, { allowlist_hosts: normalizeHostList(list) });
+    if (JSON.stringify(next) !== JSON.stringify(config)) {
+      const previous = config;
+      config = next;
+      try {
+        await saveConfig();
+      } catch (_e) {
+        config = previous;
+        return errorEnvelope("config_failed", "Failed to save configuration");
+      }
+    }
+    return okEnvelope({ ok: true });
+  }
+
+  try {
+    await wipeOriginData(host);
+    return okEnvelope({ ok: true });
+  } catch (err) {
+    return errorEnvelope(
+      "wipe_failed",
+      err && err.message ? String(err.message) : "Failed to clear site data"
+    );
+  }
+}
+
+async function handleSetDomainOverride(domain, state) {
+  const d = normalizeHostname(domain);
+  if (!d) return errorEnvelope("invalid_domain", "A valid domain is required");
+  if (
+    typeof state !== "string" ||
+    !["auto", "block", "cookieblock", "allow"].includes(state)
+  ) {
+    return errorEnvelope("invalid_state", "Invalid override state");
+  }
+  if (!wasmReady) {
+    return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
+  }
+  const res = shieldCallSync({
+    cmd: "set_domain_override",
+    domain: d,
+    state: state === "auto" ? null : state,
+    now_ms: Date.now(),
+  });
+  if (!res || res.ok !== true) {
+    return errorEnvelope(
+      "wasm_error",
+      (res && res.error) || "Failed to update domain override"
+    );
+  }
+  if (res.stats) updateLastStats(res.stats);
+  addSeenDomain(d);
+  persistSnapshot();
+  return okEnvelope({ domains: getDomainsFromCore() });
+}
+
+async function handleRetry() {
+  if (typeof initShieldWasm === "function" && typeof initShieldWasm.reset === "function") {
+    try {
+      initShieldWasm.reset();
+    } catch (_e) {
+      // Ignore reset failures; reload below still retries.
+    }
+  }
+  initPromise = beginInit();
+  await initPromise;
+  return buildState();
+}
+
+async function handleMessage(msg) {
+  switch (msg.type) {
+    case "getState":
+      return okEnvelope(await buildState());
+    case "updateConfig":
+      return handleUpdateConfig(msg.patch);
+    case "site":
+      return handleSiteAction(msg);
+    case "setDomainOverride":
+      return handleSetDomainOverride(msg.domain, msg.state);
+    case "retry":
+      return okEnvelope(await handleRetry());
+    default:
+      return errorEnvelope("unsupported_message", `Unsupported message type: ${msg.type}`);
+  }
+}
+
+async function restoreOpenTabs() {
+  let tabs = [];
+  try {
+    tabs = await browser.tabs.query({});
+  } catch (_e) {
+    return;
+  }
+  if (!Array.isArray(tabs)) return;
+  for (const tab of tabs) {
+    if (!tab || typeof tab.id !== "number" || tab.id < 0) continue;
+    const url = typeof tab.url === "string" ? tab.url : "";
+    if (isHttpUrl(url)) {
+      tabUrls.set(tab.id, url);
+      tabHosts.set(tab.id, hostOf(url));
+    }
+    refreshTabBadge(tab.id, url || tabUrls.get(tab.id) || "");
+  }
+}
+
+async function bootstrap() {
+  try {
+    await configLoadedPromise;
+  } catch (_e) {
+    // Defaults remain usable.
+  }
+  await Promise.all([
+    restoreOpenTabs().catch(() => {}),
+    initPromise ? initPromise.catch(() => {}) : Promise.resolve(),
+  ]);
+  await setupContextMenus().catch(() => {});
 }
 
 // Register webRequest listeners synchronously so cold-boot requests never leak past.
@@ -659,168 +1329,81 @@ browser.webRequest.onHeadersReceived.addListener(
   ["blocking", "responseHeaders"]
 );
 
-browser.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== "zen-shield-copy-clean-url") return;
-  const raw = info.linkUrl || info.pageUrl || tab?.url || "";
-  if (!raw || !wasmReady) return;
-  const res = shieldCallSync({ cmd: "clean_url", url: raw });
-  const clean = res?.cleaned_url || raw;
-  await copyTextToClipboard(clean);
+addEventListenerSafe(browser.contextMenus && browser.contextMenus.onClicked, (info, tab) => {
+  handleContextMenuClick(info, tab).catch(() => {});
 });
 
-browser.commands.onCommand.addListener((command) => {
+addEventListenerSafe(browser.commands && browser.commands.onCommand, (command) => {
   if (command === "clear-cache") {
-    clearCacheAndReload();
+    clearCacheAndReload().catch(() => {});
   }
 });
 
-browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.url && isHttpUrl(changeInfo.url)) {
-    tabUrls.set(tabId, changeInfo.url);
-    tabHosts.set(tabId, hostOf(changeInfo.url));
-    refreshTabBadge(tabId, changeInfo.url);
+addEventListenerSafe(browser.tabs && browser.tabs.onUpdated, (tabId, changeInfo) => {
+  if (typeof tabId !== "number" || !changeInfo) return;
+  if (typeof changeInfo.url === "string" && changeInfo.url) {
+    if (isHttpUrl(changeInfo.url)) {
+      tabUrls.set(tabId, changeInfo.url);
+      tabHosts.set(tabId, hostOf(changeInfo.url));
+      refreshTabBadge(tabId, changeInfo.url);
+    } else {
+      tabUrls.delete(tabId);
+      tabHosts.delete(tabId);
+      tabThirdParties.delete(tabId);
+      tabActionCount.delete(tabId);
+      refreshTabBadge(tabId, "");
+    }
   }
 });
 
-browser.tabs.onActivated.addListener(({ tabId }) => {
-  refreshTabBadge(tabId);
+addEventListenerSafe(browser.tabs && browser.tabs.onActivated, (activeInfo) => {
+  if (!activeInfo || typeof activeInfo.tabId !== "number") return;
+  refreshTabBadge(activeInfo.tabId);
 });
 
-browser.tabs.onRemoved.addListener(async (tabId) => {
-  const closedHost = tabHosts.get(tabId);
+addEventListenerSafe(browser.tabs && browser.tabs.onRemoved, async (tabId) => {
+  const closedHost = tabHosts.get(tabId) || "";
   tabUrls.delete(tabId);
   tabThirdParties.delete(tabId);
   tabHosts.delete(tabId);
   tabActionCount.delete(tabId);
-
-  if (closedHost && isHostMatchList(closedHost, config.burn_on_close_hosts)) {
-    const stillOpen = Array.from(tabHosts.values()).some((h) => h === closedHost);
-    if (!stillOpen) {
-      await wipeOriginData(closedHost).catch(() => {});
+  if (!closedHost) return;
+  if (!isHostMatchList(closedHost, config.burn_on_close_hosts)) return;
+  let stillOpen = false;
+  for (const host of tabHosts.values()) {
+    if (host === closedHost) {
+      stillOpen = true;
+      break;
     }
   }
+  if (stillOpen) return;
+  try {
+    await wipeOriginData(closedHost);
+  } catch (_e) {
+    // Best-effort burn-on-close wipe.
+  }
+});
+
+addEventListenerSafe(browser.storage && browser.storage.onChanged, (changes, areaName) => {
+  if (areaName && areaName !== "local") return;
+  if (!changes || !changes.config || !changes.config.newValue) return;
+  const migrated = migrateConfig(changes.config.newValue);
+  if (JSON.stringify(migrated) === JSON.stringify(config)) return;
+  config = migrated;
+  if (wasmReady) {
+    const res = shieldCallSync({ cmd: "update_config", config: coreConfig() });
+    if (res && res.ok === true) updateLastStats(res.stats);
+  }
+  refreshAllBadges();
 });
 
 browser.runtime.onMessage.addListener((msg) => {
-  if (!msg || !msg.type) return undefined;
-
-  if (msg.type === "getPopupState") {
-    return (wasmReady || wasmError ? Promise.resolve() : bootstrapPromise)
-      .then(() => browser.tabs.query({ active: true, currentWindow: true }))
-      .then(([tab]) => {
-        const tabId = tab?.id ?? -1;
-        const pageUrl = tab?.url || "";
-        const pageHost = isHttpUrl(pageUrl) ? hostOf(pageUrl) : "";
-        const tps = Array.from(tabThirdParties.get(tabId) || []);
-        const coreState = wasmReady
-          ? shieldCallSync({ cmd: "get_state", page_url: pageUrl, third_party_domains: tps })
-          : { ok: false, error: wasmError || "wasm_loading" };
-
-        return {
-          wasmReady,
-          wasmError,
-          config,
-          pageUrl,
-          pageHost,
-          pausedOnSite: isHostMatchList(pageHost, config.allowlist_hosts),
-          burnOnClose: isHostMatchList(pageHost, config.burn_on_close_hosts),
-          canvasNoiseOnSite: isHostMatchList(pageHost, config.canvas_noise_hosts),
-          siteUa: (pageHost && config.ua_per_domain?.[pageHost]) || "",
-          stats: coreState?.stats || null,
-          domainStatuses: coreState?.domain_statuses || [],
-          uaProfiles: coreState?.ua_profiles || [],
-          dynamicScriptsCount: registeredContentScripts.length,
-        };
-      });
-  }
-
-  if (msg.type === "updateConfig") {
-    config = { ...config, ...(msg.patch || {}) };
-    return persistConfig().then(() => ({ ok: true, config }));
-  }
-
-  if (msg.type === "toggleSiteList") {
-    const { listKey, host } = msg;
-    if (!host || !["allowlist_hosts", "burn_on_close_hosts", "canvas_noise_hosts"].includes(listKey)) {
-      return Promise.resolve({ ok: false });
-    }
-    const list = Array.isArray(config[listKey]) ? config[listKey].slice() : [];
-    const idx = list.indexOf(host);
-    if (idx >= 0) {
-      list.splice(idx, 1);
-    } else {
-      list.push(host);
-    }
-    config = { ...config, [listKey]: list };
-    return persistConfig().then(() => ({ ok: true, config }));
-  }
-
-  if (msg.type === "setSiteUa") {
-    const { host, profileId } = msg;
-    if (!host) return Promise.resolve({ ok: false });
-    const map = { ...(config.ua_per_domain || {}) };
-    if (!profileId || profileId === "inherit") {
-      delete map[host];
-    } else {
-      map[host] = profileId;
-    }
-    config = { ...config, ua_per_domain: map };
-    return persistConfig().then(() => ({ ok: true, config }));
-  }
-
-  if (msg.type === "setDomainOverride") {
-    if (!wasmReady) return Promise.resolve({ ok: false });
-    const res = shieldCallSync({
-      cmd: "set_domain_override",
-      domain: msg.domain,
-      state: msg.state === "auto" ? null : msg.state,
-      now_ms: Date.now(),
-    });
-    schedulePersistState();
-    return Promise.resolve({ ok: Boolean(res?.ok), stats: res?.stats || null });
-  }
-
-  if (msg.type === "clearCache") {
-    return clearCacheAndReload();
-  }
-
-  if (msg.type === "wipeSite") {
-    return wipeOriginData(msg.host);
-  }
-
-  return undefined;
+  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return undefined;
+  return handleMessage(msg).catch((err) =>
+    errorEnvelope("internal_error", err && err.message ? String(err.message) : String(err))
+  );
 });
 
-async function bootstrap() {
-  const stored = await browser.storage.local.get(["config", "heuristicSnapshot"]);
-  if (stored?.config) {
-    config = { ...DEFAULT_CONFIG, ...stored.config };
-  }
-
-  try {
-    await initShieldWasm();
-    shieldCallSync({
-      cmd: "init",
-      config,
-      snapshot: stored?.heuristicSnapshot || null,
-    });
-    wasmReady = true;
-  } catch (err) {
-    wasmReady = false;
-    wasmError = String(err);
-  }
-
-  const tabs = await browser.tabs.query({});
-  for (const tab of tabs) {
-    if (tab.id >= 0 && tab.url && isHttpUrl(tab.url)) {
-      tabUrls.set(tab.id, tab.url);
-      tabHosts.set(tab.id, hostOf(tab.url));
-      refreshTabBadge(tab.id, tab.url);
-    }
-  }
-
-  await syncDynamicContentScripts();
-  await setupContextMenus();
-}
-
-const bootstrapPromise = bootstrap();
+configLoadedPromise = loadStoredConfig();
+initPromise = beginInit();
+void bootstrap().catch(() => {});
