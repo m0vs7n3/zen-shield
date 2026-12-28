@@ -114,8 +114,8 @@
   <text x="86" y="494" class="sans body">Learned tracker promotion &amp; state</text>
 
   <!-- small side note under pipeline -->
-  <text x="70" y="542" class="sans body">Per-tab badges · per-site overrides</text>
-  <text x="70" y="560" class="sans body">Dynamic content scripts only when set</text>
+  <text x="70" y="542" class="sans body">Per-site pause · domain rules · burn list</text>
+  <text x="70" y="560" class="sans body">Every module &amp; sub-option is toggleable</text>
 
   <!-- Pipeline -> WASM arrow -->
   <line x1="322" y1="313" x2="346" y2="313" stroke="#5eead4" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -147,7 +147,7 @@
 
     <rect x="370" y="426" width="280" height="34" rx="9" fill="#142338" stroke="#ffffff" stroke-opacity="0.07"/>
     <circle cx="386" cy="443" r="3.5" fill="#f87171"/>
-    <text x="398" y="447" class="sans body">Site data (wipe, burn-on-close, UA)</text>
+    <text x="398" y="447" class="sans body">Site data (wipe, burn-on-close)</text>
   </g>
 
   <!-- WASM -> Popup arrow -->
@@ -177,7 +177,7 @@
   <rect x="758" y="212" width="372" height="70" rx="12" fill="#131e31" stroke="#ffffff" stroke-opacity="0.09"/>
   <circle cx="780" cy="240" r="4" fill="#7dd3fc"/>
   <text x="792" y="245" class="sans step-title">Idle / auto policy</text>
-  <text x="792" y="266" class="sans body">Tracks workspace visibility &amp; idle time</text>
+  <text x="792" y="266" class="sans body">Tracks tab activity &amp; idle time</text>
 
   <line x1="944" y1="282" x2="944" y2="300" stroke="#7dd3fc" stroke-width="1.8" marker-end="url(#arrowSky)"/>
 
@@ -186,7 +186,7 @@
   <rect x="774" y="322" width="92" height="28" rx="8" fill="#0d2233" stroke="#38bdf8" stroke-opacity="0.35"/>
   <text x="820" y="340" text-anchor="middle" class="sans mono" fill="#bae6fd">tabs.discard</text>
   <text x="878" y="340" class="sans body">sleep idle tabs, free memory</text>
-  <text x="774" y="359" class="sans body">Protects active, audible, pinned, split &amp; PiP tabs</text>
+  <text x="774" y="359" class="sans body">Protects active, audible, pinned &amp; allowlisted</text>
 
   <!-- Slim -> Zen profile arrow -->
   <line x1="944" y1="388" x2="944" y2="414" stroke="#7dd3fc" stroke-width="1.8" stroke-dasharray="5 5" marker-end="url(#arrowSky)"/>

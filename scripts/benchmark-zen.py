@@ -229,16 +229,26 @@ def sandbox_home_for(prof: str) -> str:
 def measure_instance(prof: str, settle_s: int, cpu_window_s: float = 4.0):
     env = os.environ.copy()
     env["HOME"] = sandbox_home_for(prof)
-    proc = subprocess.Popen(
-        ["zen-browser", "--new-instance", "--profile", prof, "--no-remote"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        start_new_session=True,
-    )
-    try:
+    proc = None
+    for attempt in range(2):
+        proc = subprocess.Popen(
+            ["zen-browser", "--new-instance", "--profile", prof, "--no-remote"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
         time.sleep(settle_s)
         m1 = read_mem(proc.pid, prof)
+        if m1["procs"] > 0:
+            break
+        # Transient launch failure (e.g. profile still releasing): retry once.
+        stop_proc(proc)
+        proc = None
+        time.sleep(1.5)
+    if proc is None or m1["procs"] == 0:
+        raise RuntimeError(f"browser did not start for profile {prof}")
+    try:
         hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
         c1 = sample_cpu_jiffies(m1["pids"])
         t0 = time.monotonic()
@@ -297,6 +307,7 @@ def prepare_profile(mode: str, urls: list, extra_prefs: str = ""):
         )
         time.sleep(9)
         stop_proc(proc)
+        time.sleep(1.5)
         with open(os.path.join(prof, "user.js"), "a") as f:
             f.write(f'user_pref("browser.startup.homepage", "{homepage}");\n')
     return prof
@@ -518,16 +529,10 @@ def main():
             )
 
     if ("privacy", "stock") in results and ("privacy", "slim") in results:
-        sp = results[("privacy", "stock")]["privacy"]
-        op = results[("privacy", "slim")]["privacy"]
-        print("\n## Local Lab Request Observations (`privacy` scenario)\n")
-        print("| Check | Stock Zen `1.28b` | Slim-embedded (preset + zen-slim extension) |")
-        print("|---|---|---|")
-        print(f"| Tracking params stripped (`utm_source`/`fbclid`) | {'PASS' if sp['dirty_clean'] else 'FAIL'} | {'PASS' if op['dirty_clean'] else 'FAIL'} |")
-        print(f"| Redirector unwrapped (`google.com/url`) | {'PASS' if sp['redir_clean'] else 'FAIL'} | {'PASS' if op['redir_clean'] else 'FAIL'} |")
-        print(f"| LAN/WS requests reaching `127.0.0.1` | {sp['lan_hits']} | {op['lan_hits']} |")
-        print(f"| `Sec-GPC: 1` requests sent | {sp['gpc_hits']} | {op['gpc_hits']} |")
-        print(f"| Site-4 tracker `Referer` header | `{sp['s4_ref']}` | `{op['s4_ref']}` |")
+        print(
+            "\nNote: the `privacy` scenario is a proxy-lab memory load. zen-shield is not "
+            "installed in either memory-benchmark arm, so request-filtering checks are not reported."
+        )
 
     structured = {
         "meta": {
@@ -538,7 +543,8 @@ def main():
             "scenarios": scenarios,
             "windows": {sc: SCENARIO_WINDOWS[sc] for sc in scenarios},
             "note": "Local synthetic benchmark; both arms use the same browser binary, "
-            "settle/CPU windows, and isolated temp HOME + profile.",
+            "settle/CPU windows, and isolated temp HOME + profile. The privacy scenario is a "
+            "proxy-lab memory load; zen-shield is not installed in either arm.",
         },
         "scenarios": {
             sc: {

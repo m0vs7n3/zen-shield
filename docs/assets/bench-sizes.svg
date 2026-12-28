@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img" aria-label="Shipping footprint">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0f16"/><stop offset="0.55" stop-color="#0e1420"/><stop offset="1" stop-color="#0a0e15"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="0.12" cy="0" r="0.7">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.20"/><stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="0.95" cy="0.15" r="0.65">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.14"/><stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M48 0H0V48" fill="none" stroke="#ffffff" stroke-opacity="0.04"/>
+    </pattern>
+    <linearGradient id="emerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#047857"/><stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0284c7"/><stop offset="1" stop-color="#7dd3fc"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="472" fill="url(#bg)"/>
+  <rect width="1200" height="472" fill="url(#grid)"/>
+  <rect width="1200" height="472" fill="url(#glowA)"/>
+  <rect width="1200" height="472" fill="url(#glowB)"/>
+  <g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+    <circle cx="56" cy="46" r="4" fill="#34d399"/>
+    <text x="72" y="51" fill="#6ee7b7" font-size="13" font-weight="700" letter-spacing="2">MEASURED BENCHMARK</text>
+    <text x="56" y="98" fill="#f8fafc" font-size="34" font-weight="800" letter-spacing="-0.5">Shipping footprint</text>
+    <text x="56" y="128" fill="#9fb0c6" font-size="15">Every artifact built from this repo · sizes measured from the release build.</text>
+    <g filter="url(#soft)"><rect x="56" y="176" width="252" height="176" rx="18" fill="#111826" stroke="#ffffff" stroke-opacity="0.10"/></g><rect x="78" y="200" width="34" height="6" rx="3" fill="#34d399"/><text x="78" y="244" fill="#f8fafc" font-size="34" font-weight="800" letter-spacing="-0.6">216.4 KiB</text><text x="78" y="272" fill="#cbd5e1" font-size="14" font-weight="600">Rust → WASM engine</text><text x="78" y="296" fill="#7c8aa0" font-size="11">zen_shield.wasm · budget 230 KiB</text><text x="78" y="326" fill="#64748b" font-size="11">221,562 bytes</text><g filter="url(#soft)"><rect x="326" y="176" width="252" height="176" rx="18" fill="#111826" stroke="#ffffff" stroke-opacity="0.10"/></g><rect x="348" y="200" width="34" height="6" rx="3" fill="#2dd4bf"/><text x="348" y="244" fill="#f8fafc" font-size="34" font-weight="800" letter-spacing="-0.6">111.5 KiB</text><text x="348" y="272" fill="#cbd5e1" font-size="14" font-weight="600">Zen Shield addon</text><text x="348" y="296" fill="#7c8aa0" font-size="11">XPI · extension + engine</text><text x="348" y="326" fill="#64748b" font-size="11">114,197 bytes</text><g filter="url(#soft)"><rect x="596" y="176" width="252" height="176" rx="18" fill="#111826" stroke="#ffffff" stroke-opacity="0.10"/></g><rect x="618" y="200" width="34" height="6" rx="3" fill="#38bdf8"/><text x="618" y="244" fill="#f8fafc" font-size="34" font-weight="800" letter-spacing="-0.6">10.1 KiB</text><text x="618" y="272" fill="#cbd5e1" font-size="14" font-weight="600">Zen Slim addon</text><text x="618" y="296" fill="#7c8aa0" font-size="11">XPI · pure WebExtension</text><text x="618" y="326" fill="#64748b" font-size="11">10,385 bytes</text><g filter="url(#soft)"><rect x="866" y="176" width="252" height="176" rx="18" fill="#111826" stroke="#ffffff" stroke-opacity="0.10"/></g><rect x="888" y="200" width="34" height="6" rx="3" fill="#818cf8"/><text x="888" y="244" fill="#f8fafc" font-size="34" font-weight="800" letter-spacing="-0.6">553.5 KiB</text><text x="888" y="272" fill="#cbd5e1" font-size="14" font-weight="600">zen-slim CLI</text><text x="888" y="296" fill="#7c8aa0" font-size="11">Rust profile embedder · 0 daemons</text><text x="888" y="326" fill="#64748b" font-size="11">566,736 bytes</text><g><rect x="56" y="384" width="1088" height="58" rx="14" fill="#0f1a18" stroke="#34d399" stroke-opacity="0.25"/><circle cx="86" cy="413" r="7" fill="#34d399"/><text x="106" y="408" fill="#e2e8f0" font-size="14" font-weight="650">No native host, no experiment API, no privileged daemon, no telemetry.</text><text x="106" y="428" fill="#7c8aa0" font-size="12">The former power companion stack was removed: zen-slim is a 10 KiB pure WebExtension embedded via prefs + XPI.</text></g>
+  </g>
+</svg>
