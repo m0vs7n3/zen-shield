@@ -68,6 +68,12 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Build WASM and zen-slim CLI for tests
+        run: |
+          cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release
+          cp target/wasm32-unknown-unknown/wasm-release/zen_shield_wasm.wasm extensions/zen-shield-ext/zen_shield.wasm
+          cargo build --release --bin zen-slim
+
       - name: Lint JS
         run: npm run lint
 
