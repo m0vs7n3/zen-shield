@@ -197,6 +197,13 @@ tests/js/                  Node --test suite + VM harness + QA_MATRIX.md
 docs/                      architecture, benchmark data, assets (SVG/PNG)
 ```
 
+## Documentation
+
+- [docs/ZEN_SHIELD_ARCHITECTURE.md](docs/ZEN_SHIELD_ARCHITECTURE.md) — Rust core, WASM ABI, and extension architecture
+- [tests/QA_MATRIX.md](tests/QA_MATRIX.md) — QA coverage matrix and verification commands
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and local checks
+- [SECURITY.md](SECURITY.md) — security model and vulnerability reporting
+
 ## Security & limitations
 
 - Everything runs locally. The only network helper is `browser.dns.resolve()` for hostnames the browser itself requests. Zero telemetry, zero remote config.
