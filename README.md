@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981.svg" alt="Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Rust-%E2%86%92%20WASM-216.4%20KiB-06b6d4.svg" alt="WASM 216.4 KiB" />
+  <img src="https://img.shields.io/badge/Rust-%E2%86%92%20WASM-216.8%20KiB-06b6d4.svg" alt="WASM 216.8 KiB" />
   <img src="https://img.shields.io/badge/zen--slim-10.1%20KiB%20XPI-34d399.svg" alt="zen-slim 10.1 KiB" />
   <img src="https://img.shields.io/badge/native%20host-none-6366f1.svg" alt="No native host" />
 </p>
@@ -23,7 +23,7 @@ No telemetry. No native host. No privileged experiment APIs. No fake memory gaug
 
 ### 1. zen-shield (`zen-shield@neonbrowser.org`, v0.3.0)
 
-MV2 WebExtension (`webRequest` blocking) + `zen_shield.wasm` (216.4 KiB, `#![forbid(unsafe_code)]` Rust core). The popup has two tabs: **Overview** (current site, real stats, domain rules) and **Settings** (every module and sub-option is configurable).
+MV2 WebExtension (`webRequest` blocking) + `zen_shield.wasm` (216.8 KiB, `#![forbid(unsafe_code)]` Rust core). The popup has two tabs: **Overview** (current site, real stats, domain rules) and **Settings** (every module and sub-option is configurable).
 
 | Group | Setting | Key | Default |
 |---|---|---|---|
@@ -132,15 +132,15 @@ All benchmarks are reproducible from this repo; raw data lives in `docs/benchmar
 ### Shipping footprint
 
 <p align="center">
-  <img src="docs/assets/bench-sizes.svg" width="100%" alt="Artifact footprint: WASM 216.4 KiB, shield XPI 111.5 KiB, slim XPI 10.1 KiB, CLI 553.5 KiB" />
+  <img src="docs/assets/bench-sizes.svg" width="100%" alt="Artifact footprint: WASM 216.8 KiB, shield XPI 111.9 KiB, slim XPI 10.1 KiB, CLI 544.4 KiB" />
 </p>
 
 | Artifact | Size | Notes |
 |---|---:|---|
-| `zen_shield.wasm` | **216.4 KiB** (221,562 B) | budget ≤ 230 KiB |
-| `zen-shield@neonbrowser.org.xpi` | **111.5 KiB** (114,224 B) | extension + WASM |
+| `zen_shield.wasm` | **216.8 KiB** (221,973 B) | budget ≤ 230 KiB |
+| `zen-shield@neonbrowser.org.xpi` | **111.9 KiB** (114,543 B) | extension + WASM |
 | `zen-slim@neonbrowser.org.xpi` | **10.1 KiB** (10,385 B) | pure WebExtension |
-| `zen-slim` release binary | **553.5 KiB** (566,736 B) | profile embedder; not a daemon |
+| `zen-slim` release binary | **544.4 KiB** (557,464 B) | profile embedder; not a daemon |
 | native host / power companion | **0 B** | removed |
 
 ### Memory benchmark (real Zen 1.28b, synthetic local tabs)
@@ -167,8 +167,8 @@ All benchmarks are reproducible from this repo; raw data lives in `docs/benchmar
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                 # 67 Rust tests (46 core, 3 wasm ABI, 18 zen-slim CLI)
-npm ci && npm run lint && npm test     # ESLint + 136 Node tests (25 suites)
+cargo test --workspace                 # 70 Rust tests (47 core, 3 wasm ABI, 20 zen-slim CLI)
+npm ci && npm run lint && npm test     # ESLint + 138 Node tests (25 suites)
 bash scripts/package-shield.sh && bash scripts/package-ext.sh
 bash scripts/check-sizes.sh            # WASM ≤ 230 KiB, binary ≤ 3 MiB, prints XPI sizes
 python3 scripts/smoke-zen.py           # headless Zen: shield + slim active, no extension JS errors

@@ -139,7 +139,9 @@ fn parse_profiles_ini(ini: &Path) -> Result<PathBuf, String> {
             if path.is_empty() {
                 continue;
             }
-            let is_relative = get("IsRelative").map(|v| v != "0").unwrap_or(true);
+            let is_relative = get("IsRelative")
+                .map(|v| unquote_ini_value(v) != "0")
+                .unwrap_or(true);
             let is_default = get("Default")
                 .map(|v| unquote_ini_value(v) == "1")
                 .unwrap_or(false);
@@ -212,7 +214,11 @@ pub(crate) fn embed_preset_with_home(
 
     let block = render_managed_block(preset, with_shield);
     let user_js_path = profile.join("user.js");
-    let existing = fs::read_to_string(&user_js_path).unwrap_or_default();
+    let existing = match fs::read_to_string(&user_js_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", user_js_path.display())),
+    };
     if has_unterminated_managed_block(&existing) {
         return Err(format!(
             "refusing to embed: {} contains an unterminated zen-slim managed block; fix or remove it first",
@@ -220,15 +226,6 @@ pub(crate) fn embed_preset_with_home(
         ));
     }
     let merged = merge_user_js(&existing, &block);
-
-    if dry_run {
-        println!("--- DRY RUN: {} ---\n{merged}", user_js_path.display());
-        println!("Would install extension ID: {EXT_ID}");
-        if with_shield {
-            println!("Would install extension ID: {SHIELD_EXT_ID}");
-        }
-        return Ok(());
-    }
 
     let slim_src = resolve_xpi_path(
         xpi_path,
@@ -247,6 +244,29 @@ pub(crate) fn embed_preset_with_home(
         None
     };
 
+    if dry_run {
+        println!("--- DRY RUN: {} ---\n{merged}", user_js_path.display());
+        println!(
+            "Would install extension ID: {EXT_ID} (from {})",
+            slim_src.display()
+        );
+        if let Some(src) = &shield_src {
+            println!(
+                "Would install extension ID: {SHIELD_EXT_ID} (from {})",
+                src.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let slim_dest = copy_extension(profile, &slim_src, EXT_ID)?;
+    if let Some(src) = shield_src {
+        if let Err(e) = copy_extension(profile, &src, SHIELD_EXT_ID) {
+            let _ = fs::remove_file(&slim_dest);
+            return Err(e);
+        }
+    }
+
     fs::write(&user_js_path, &merged)
         .map_err(|e| format!("failed to write {}: {e}", user_js_path.display()))?;
     println!(
@@ -255,15 +275,10 @@ pub(crate) fn embed_preset_with_home(
         user_js_path.display()
     );
 
-    copy_extension(profile, &slim_src, EXT_ID)?;
-    if let Some(src) = shield_src {
-        copy_extension(profile, &src, SHIELD_EXT_ID)?;
-    }
-
     Ok(())
 }
 
-fn copy_extension(profile: &Path, src_xpi: &Path, ext_id: &str) -> Result<(), String> {
+fn copy_extension(profile: &Path, src_xpi: &Path, ext_id: &str) -> Result<PathBuf, String> {
     let ext_dir = profile.join("extensions");
     fs::create_dir_all(&ext_dir)
         .map_err(|e| format!("failed to create {}: {e}", ext_dir.display()))?;
@@ -276,7 +291,7 @@ fn copy_extension(profile: &Path, src_xpi: &Path, ext_id: &str) -> Result<(), St
         )
     })?;
     println!("Installed extension -> {}", dest_xpi.display());
-    Ok(())
+    Ok(dest_xpi)
 }
 
 fn resolve_xpi_path(
@@ -350,7 +365,8 @@ pub(crate) fn revert_preset_at(profile: &Path, home: &Path) -> Result<(), String
     for id in [EXT_ID, SHIELD_EXT_ID, LEGACY_POWER_EXT_ID] {
         let xpi = profile.join("extensions").join(format!("{id}.xpi"));
         if xpi.exists() || xpi.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&xpi);
+            fs::remove_file(&xpi)
+                .map_err(|e| format!("failed to remove {}: {e}", xpi.display()))?;
             println!("Removed extension {}", xpi.display());
         }
     }
@@ -372,18 +388,69 @@ fn remove_legacy_host_artifacts(home: &Path) {
     }
 }
 
+fn managed_block_status(user_js: &str) -> &'static str {
+    let mut rest = user_js;
+    let mut in_block = false;
+    let mut found_valid = false;
+    loop {
+        let next_start = rest.find(BLOCK_START);
+        let next_end = rest.find(BLOCK_END);
+        match (next_start, next_end) {
+            (None, None) => break,
+            (Some(s), None) => {
+                if in_block {
+                    return "malformed (unterminated)";
+                }
+                in_block = true;
+                rest = &rest[s + BLOCK_START.len()..];
+            }
+            (None, Some(e)) => {
+                if !in_block {
+                    return "malformed (out-of-order)";
+                }
+                in_block = false;
+                found_valid = true;
+                rest = &rest[e + BLOCK_END.len()..];
+            }
+            (Some(s), Some(e)) if s < e => {
+                if in_block {
+                    return "malformed (unterminated)";
+                }
+                in_block = true;
+                rest = &rest[s + BLOCK_START.len()..];
+            }
+            (Some(_), Some(e)) => {
+                if !in_block {
+                    return "malformed (out-of-order)";
+                }
+                in_block = false;
+                found_valid = true;
+                rest = &rest[e + BLOCK_END.len()..];
+            }
+        }
+    }
+    if in_block {
+        "malformed (unterminated)"
+    } else if found_valid {
+        "present"
+    } else {
+        "absent"
+    }
+}
+
 pub fn audit_profile(profile: &Path) -> Result<(), String> {
     println!("Profile: {}", profile.display());
     if !profile.exists() {
         println!("  (profile directory does not exist)");
         return Ok(());
     }
-    let user_js = fs::read_to_string(profile.join("user.js")).unwrap_or_default();
-    let has_block = user_js.contains(BLOCK_START) && user_js.contains(BLOCK_END);
-    println!(
-        "Managed block: {}",
-        if has_block { "present" } else { "absent" }
-    );
+    let user_js_path = profile.join("user.js");
+    let user_js = match fs::read_to_string(&user_js_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", user_js_path.display())),
+    };
+    println!("Managed block: {}", managed_block_status(&user_js));
     for id in [EXT_ID, SHIELD_EXT_ID] {
         let xpi = profile.join("extensions").join(format!("{id}.xpi"));
         println!(
@@ -506,9 +573,78 @@ mod tests {
         let profile = root.join("profile");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&profile).unwrap();
-        embed_preset_with_home(&profile, &home, Preset::Balanced, false, None, None, true).unwrap();
+        let slim_xpi = make_xpi(&root, "slim.xpi");
+        embed_preset_with_home(
+            &profile,
+            &home,
+            Preset::Balanced,
+            false,
+            Some(&slim_xpi),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(!profile.join("user.js").exists());
         assert!(!profile.join("extensions").exists());
+
+        // Dry run must fail early if explicit XPI path is missing.
+        let missing_xpi = root.join("missing.xpi");
+        let err = embed_preset_with_home(
+            &profile,
+            &home,
+            Preset::Balanced,
+            false,
+            Some(&missing_xpi),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not found"),
+            "expected missing XPI error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_block_status_detects_malformed_markers() {
+        assert_eq!(managed_block_status(""), "absent");
+        assert_eq!(
+            managed_block_status(&format!("{BLOCK_START}\npref();\n{BLOCK_END}\n")),
+            "present"
+        );
+        assert_eq!(
+            managed_block_status(&format!("{BLOCK_START}\npref();\n")),
+            "malformed (unterminated)"
+        );
+        assert_eq!(
+            managed_block_status(&format!("{BLOCK_END}\n{BLOCK_START}\n")),
+            "malformed (out-of-order)"
+        );
+        assert_eq!(
+            managed_block_status(&format!("{BLOCK_END}\n")),
+            "malformed (out-of-order)"
+        );
+    }
+
+    #[test]
+    fn profiles_ini_quoted_is_relative_is_unquoted() {
+        let root = temp_dir("quoted-rel");
+        let home = root.join("home");
+        let zen_dir = home.join(".config/zen");
+        let abs_profile = root.join("abs-profile");
+        fs::create_dir_all(&zen_dir).unwrap();
+        fs::create_dir_all(&abs_profile).unwrap();
+        fs::write(abs_profile.join("prefs.js"), "").unwrap();
+        fs::write(
+            zen_dir.join("profiles.ini"),
+            format!(
+                "[Profile0]\nIsRelative=\"0\"\nPath=\"{}\"\nDefault=1\n",
+                abs_profile.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(discover_profile_in(&home).unwrap(), abs_profile);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -50,6 +50,10 @@ fn cmd_embed(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if shield_xpi_path.is_some() && !with_shield {
+        return Err("--shield-xpi requires --with-shield".to_string());
+    }
+
     let profile = profile::resolve_profile_dir(profile_path.as_deref())?;
     profile::embed_preset(
         &profile,

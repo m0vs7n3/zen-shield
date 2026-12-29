@@ -693,8 +693,12 @@ function waitForDns(host, timeoutMs) {
 }
 
 function shouldRunDnsGuard(details, initiatorUrl) {
-  if (!config.enabled || !config.lan_guard_enabled) return false;
-  if (!config.lan_block_dns_rebinding && !config.lan_block_cname_cloaking) return false;
+  const lanDnsActive =
+    config.lan_guard_enabled &&
+    (config.lan_block_dns_rebinding || config.lan_block_cname_cloaking);
+  const cnameLearnActive =
+    config.heuristic_enabled && config.heuristic_learn_cname;
+  if (!config.enabled || (!lanDnsActive && !cnameLearnActive)) return false;
   if (!initiatorUrl || !isPublicHttpUrl(initiatorUrl)) return false;
   const targetHost = hostOf(details.url);
   if (!targetHost || isLiteralHost(targetHost)) return false;
@@ -712,6 +716,7 @@ function applyDnsGuard(details, initiatorUrl, info) {
     cmd: "on_dns_resolved",
     url: details.url,
     initiator_url: initiatorUrl,
+    is_main_frame: details.type === "main_frame",
     resolved_ips: Array.isArray(info && info.ips) ? info.ips : [],
     cname: info && info.cname ? info.cname : null,
     persist: false,
@@ -815,10 +820,22 @@ async function refreshAllBadges() {
   }
 }
 
+function rollbackWasmConfig() {
+  if (!wasmReady) return;
+  try {
+    shieldCallSync({ cmd: "update_config", config: coreConfig() });
+  } catch (_err) {
+    // Ignore rollback sync failure.
+  }
+}
+
 async function saveConfig() {
   if (wasmReady) {
     const res = shieldCallSync({ cmd: "update_config", config: coreConfig() });
-    if (res && res.ok === true) updateLastStats(res.stats);
+    if (!res || res.ok !== true) {
+      throw new Error((res && res.error) || "Failed to update WASM config");
+    }
+    if (res.stats) updateLastStats(res.stats);
   }
   await browser.storage.local.set({ config: publicConfig() });
   await refreshAllBadges();
@@ -930,8 +947,12 @@ function handleBeforeRequestReady(details) {
     }
     return waitForDns(targetHost, config.dns_timeout_ms).then((outcome) => {
       if (outcome.timedOut || !outcome.info) return {};
-      if (!config.enabled || !config.lan_guard_enabled) return {};
-      if (!config.lan_block_dns_rebinding && !config.lan_block_cname_cloaking) return {};
+      const lanDnsActive =
+        config.lan_guard_enabled &&
+        (config.lan_block_dns_rebinding || config.lan_block_cname_cloaking);
+      const cnameLearnActive =
+        config.heuristic_enabled && config.heuristic_learn_cname;
+      if (!config.enabled || (!lanDnsActive && !cnameLearnActive)) return {};
       return applyDnsGuard(details, initiatorUrl, outcome.info);
     });
   }
@@ -1243,13 +1264,7 @@ async function handleUpdateConfig(patch) {
       await saveConfig();
     } catch (_e) {
       config = previous;
-      if (wasmReady) {
-        try {
-          shieldCallSync({ cmd: "update_config", config: coreConfig() });
-        } catch (_err) {
-          // Ignore rollback sync failure.
-        }
-      }
+      rollbackWasmConfig();
       return errorEnvelope("config_failed", "Failed to save configuration");
     }
   }
@@ -1263,13 +1278,7 @@ async function handleResetConfig() {
     await saveConfig();
   } catch (_e) {
     config = previous;
-    if (wasmReady) {
-      try {
-        shieldCallSync({ cmd: "update_config", config: coreConfig() });
-      } catch (_err) {
-        // Ignore rollback sync failure.
-      }
-    }
+    rollbackWasmConfig();
     return errorEnvelope("config_failed", "Failed to reset configuration");
   }
   return okEnvelope({ config: publicConfig() });
@@ -1304,6 +1313,7 @@ async function handleSiteAction(msg) {
         await saveConfig();
       } catch (_e) {
         config = previous;
+        rollbackWasmConfig();
         return errorEnvelope("config_failed", "Failed to save configuration");
       }
     }
@@ -1322,6 +1332,7 @@ async function handleSiteAction(msg) {
         await saveConfig();
       } catch (_e) {
         config = previous;
+        rollbackWasmConfig();
         return errorEnvelope("config_failed", "Failed to save configuration");
       }
     }

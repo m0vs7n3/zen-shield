@@ -150,6 +150,8 @@ pub enum ShieldRequest {
         #[serde(default, alias = "initiator_url")]
         origin_url: String,
         #[serde(default)]
+        is_main_frame: bool,
+        #[serde(default)]
         resolved_ips: Vec<String>,
         cname: Option<String>,
         #[serde(default)]
@@ -438,10 +440,18 @@ impl ShieldEngine {
             ShieldRequest::OnDnsResolved {
                 url,
                 origin_url,
+                is_main_frame,
                 resolved_ips,
                 cname,
                 now_ms,
-            } => self.eval_dns_resolved(&url, &origin_url, &resolved_ips, cname.as_deref(), now_ms),
+            } => self.eval_dns_resolved(
+                &url,
+                &origin_url,
+                is_main_frame,
+                &resolved_ips,
+                cname.as_deref(),
+                now_ms,
+            ),
             ShieldRequest::OnBeforeSendHeaders {
                 url,
                 origin_url,
@@ -607,15 +617,18 @@ impl ShieldEngine {
         &mut self,
         url: &str,
         origin_url: &str,
+        is_main_frame: bool,
         resolved_ips: &[String],
         cname: Option<&str>,
         now_ms: u64,
     ) -> ShieldResponse {
         let mut r = ShieldResponse::ok();
+        let lan_on = self.config.lan_guard_enabled;
+        let can_learn_cname = self.config.heuristic_enabled && self.config.heuristic_learn_cname;
         if !self.config.enabled
-            || !self.config.lan_guard_enabled
+            || (!lan_on && !can_learn_cname)
             || self.is_page_allowlisted(origin_url)
-            || self.is_page_allowlisted(url)
+            || (is_main_frame && self.is_page_allowlisted(url))
         {
             r.before_request = Some(BeforeRequestDecision {
                 cancel: false,
@@ -628,26 +641,24 @@ impl ShieldEngine {
         }
 
         let mut reason = None;
-        if self.config.lan_block_private_ips {
+        if lan_on && self.config.lan_block_private_ips {
             reason = check_literal_request(origin_url, url);
         }
-        if reason.is_none() && self.config.lan_block_dns_rebinding {
+        if reason.is_none() && lan_on && self.config.lan_block_dns_rebinding {
             reason = check_dns_rebinding(origin_url, url, resolved_ips);
         }
-        if reason.is_none() && self.config.lan_block_cname_cloaking {
-            reason = check_cname_cloaking(origin_url, url, cname);
-        }
-        if let Some(reason) = reason {
-            match reason {
-                LanBlockReason::DnsRebinding => self.stats.blocked_dns_rebind += 1,
-                LanBlockReason::CloakedTrackerCname => {
-                    self.stats.blocked_cname += 1;
-                    if self.config.heuristic_enabled && self.config.heuristic_learn_cname {
-                        if let (Some(oh), Some(th)) = (extract_host(origin_url), extract_host(url))
-                        {
+
+        let mut block_cname = false;
+        if reason.is_none() && (lan_on && self.config.lan_block_cname_cloaking || can_learn_cname) {
+            if let Some(cname_reason) = check_cname_cloaking(origin_url, url, cname) {
+                if can_learn_cname {
+                    if let (Some(oh), Some(raw_cname)) = (extract_host(origin_url), cname) {
+                        let cname_host =
+                            raw_cname.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if !cname_host.is_empty() {
                             if let Some(promoted_state) = self.learner.record_tracking_signal(
                                 &oh,
-                                &th,
+                                &cname_host,
                                 TrackingSignals {
                                     cname_cloaked: true,
                                     ..TrackingSignals::default()
@@ -659,6 +670,21 @@ impl ShieldEngine {
                                 r.promoted = promoted_state != TrackerState::Allow;
                             }
                         }
+                    }
+                }
+                if lan_on && self.config.lan_block_cname_cloaking {
+                    reason = Some(cname_reason);
+                    block_cname = true;
+                }
+            }
+        }
+
+        if let Some(reason) = reason {
+            match reason {
+                LanBlockReason::DnsRebinding => self.stats.blocked_dns_rebind += 1,
+                LanBlockReason::CloakedTrackerCname => {
+                    if block_cname {
+                        self.stats.blocked_cname += 1;
                     }
                 }
                 LanBlockReason::PrivateLiteral => self.stats.blocked_lan += 1,
@@ -1784,8 +1810,9 @@ mod tests {
                 .enumerate()
             {
                 let resp = engine.handle(ShieldRequest::OnDnsResolved {
-                    url: "https://cdn.cname-tracker.net/script.js".to_string(),
+                    url: format!("https://fp.{origin}/script.js"),
                     origin_url: format!("https://{origin}/"),
+                    is_main_frame: false,
                     resolved_ips: vec!["93.184.216.34".to_string()],
                     cname: Some("sub.online-metrix.net.".to_string()),
                     now_ms: 10 + i as u64,
@@ -1796,13 +1823,17 @@ mod tests {
                 assert_eq!(resp.promoted, learn && i == 2, "cname learn gate {learn}");
             }
             assert_eq!(engine.stats.blocked_cname, 3);
-            let rec = engine.learner.domain_record("cname-tracker.net");
+            // Learner must record the resolved CNAME target, not the first-party request host.
+            let rec = engine.learner.domain_record("online-metrix.net");
             assert_eq!(rec.is_some(), learn);
+            assert!(engine.learner.domain_record("origin1.test").is_none());
             if let Some(rec) = rec {
                 assert_eq!(rec.learned_state, TrackerState::Cookieblock);
+                assert!(rec.signals.cname_cloaked);
             }
         }
 
+        // With CNAME blocking off but heuristic_learn_cname on, observe & learn without blocking.
         let mut engine = ShieldEngine::new();
         engine.config.lan_block_cname_cloaking = false;
         for (i, origin) in ["origin1.test", "origin2.test", "origin3.test"]
@@ -1810,17 +1841,41 @@ mod tests {
             .enumerate()
         {
             let resp = engine.handle(ShieldRequest::OnDnsResolved {
-                url: "https://cdn.cname-off.net/script.js".to_string(),
+                url: format!("https://fp.{origin}/script.js"),
                 origin_url: format!("https://{origin}/"),
+                is_main_frame: false,
                 resolved_ips: vec!["93.184.216.34".to_string()],
                 cname: Some("sub.online-metrix.net.".to_string()),
                 now_ms: 20 + i as u64,
             });
             assert!(!resp.before_request.unwrap().cancel);
+            assert_eq!(resp.promoted, i == 2);
+        }
+        assert_eq!(engine.stats.blocked_cname, 0);
+        let rec = engine.learner.domain_record("online-metrix.net").unwrap();
+        assert_eq!(rec.learned_state, TrackerState::Cookieblock);
+
+        // With both lan_guard_enabled off and heuristic_learn_cname off, neither blocks nor learns.
+        let mut engine = ShieldEngine::new();
+        engine.config.lan_guard_enabled = false;
+        engine.config.heuristic_learn_cname = false;
+        for (i, origin) in ["origin1.test", "origin2.test", "origin3.test"]
+            .iter()
+            .enumerate()
+        {
+            let resp = engine.handle(ShieldRequest::OnDnsResolved {
+                url: format!("https://fp.{origin}/script.js"),
+                origin_url: format!("https://{origin}/"),
+                is_main_frame: false,
+                resolved_ips: vec!["93.184.216.34".to_string()],
+                cname: Some("sub.online-metrix.net.".to_string()),
+                now_ms: 30 + i as u64,
+            });
+            assert!(!resp.before_request.unwrap().cancel);
             assert!(!resp.promoted);
         }
         assert_eq!(engine.stats.blocked_cname, 0);
-        assert!(engine.learner.domain_record("cname-off.net").is_none());
+        assert!(engine.learner.domain_record("online-metrix.net").is_none());
     }
 
     #[test]
@@ -1957,6 +2012,7 @@ mod tests {
             let resp = engine.handle(ShieldRequest::OnDnsResolved {
                 url: "http://127.0.0.1:8080/admin".to_string(),
                 origin_url: "https://public.example/".to_string(),
+                is_main_frame: false,
                 resolved_ips: vec![],
                 cname: None,
                 now_ms: 2,
@@ -1982,6 +2038,7 @@ mod tests {
         let dns = engine.handle(ShieldRequest::OnDnsResolved {
             url: "http://127.0.0.1:8080/admin".to_string(),
             origin_url: "https://public.example/".to_string(),
+            is_main_frame: false,
             resolved_ips: vec![],
             cname: None,
             now_ms: 4,
@@ -1998,6 +2055,7 @@ mod tests {
             let resp = engine.handle(ShieldRequest::OnDnsResolved {
                 url: "https://rebind.example/steal".to_string(),
                 origin_url: "https://public.example/".to_string(),
+                is_main_frame: false,
                 resolved_ips: vec!["127.0.0.1".to_string()],
                 cname: None,
                 now_ms: 1,
@@ -2016,6 +2074,7 @@ mod tests {
             let resp = engine.handle(ShieldRequest::OnDnsResolved {
                 url: "https://fp.bank.example.com/script.js".to_string(),
                 origin_url: "https://bank.example.com/".to_string(),
+                is_main_frame: false,
                 resolved_ips: vec!["93.184.216.34".to_string()],
                 cname: Some("sub.online-metrix.net.".to_string()),
                 now_ms: 2,
@@ -2035,6 +2094,7 @@ mod tests {
         let resp = engine.handle(ShieldRequest::OnDnsResolved {
             url: "https://fp.bank.example.com/script.js".to_string(),
             origin_url: "https://bank.example.com/".to_string(),
+            is_main_frame: false,
             resolved_ips: vec!["127.0.0.1".to_string()],
             cname: Some("sub.online-metrix.net.".to_string()),
             now_ms: 3,
@@ -2052,6 +2112,7 @@ mod tests {
         let resp = engine.handle(ShieldRequest::OnDnsResolved {
             url: "https://fp.bank.example.com/script.js".to_string(),
             origin_url: "https://bank.example.com/".to_string(),
+            is_main_frame: false,
             resolved_ips: vec!["127.0.0.1".to_string()],
             cname: Some("sub.online-metrix.net.".to_string()),
             now_ms: 4,
@@ -2069,12 +2130,46 @@ mod tests {
         let resp = engine.handle(ShieldRequest::OnDnsResolved {
             url: "http://127.0.0.1:8080/".to_string(),
             origin_url: "https://public.example/".to_string(),
+            is_main_frame: false,
             resolved_ips: vec![],
             cname: None,
             now_ms: 5,
         });
         assert!(!resp.before_request.unwrap().cancel);
         assert_eq!(engine.stats.blocked_lan, 0);
+    }
+
+    #[test]
+    fn dns_resolved_allowlist_only_applies_to_url_on_main_frame() {
+        let mut engine = ShieldEngine::new();
+        engine.config.allowlist_hosts = vec!["allowed.example".to_string()];
+
+        // Subresource to an allowlisted host from a non-allowlisted origin must still be guarded.
+        let sub = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "https://allowed.example/rebind".to_string(),
+            origin_url: "https://attacker.example/".to_string(),
+            is_main_frame: false,
+            resolved_ips: vec!["127.0.0.1".to_string()],
+            cname: None,
+            now_ms: 1,
+        });
+        let dec = sub.before_request.unwrap();
+        assert!(
+            dec.cancel,
+            "subresource DNS rebinding must not bypass via target allowlist"
+        );
+        assert_eq!(dec.reason.as_deref(), Some("DnsRebinding"));
+
+        // Main-frame navigation to an allowlisted host respects the allowlist.
+        let main = engine.handle(ShieldRequest::OnDnsResolved {
+            url: "https://allowed.example/page".to_string(),
+            origin_url: "https://attacker.example/".to_string(),
+            is_main_frame: true,
+            resolved_ips: vec!["127.0.0.1".to_string()],
+            cname: None,
+            now_ms: 2,
+        });
+        assert!(!main.before_request.unwrap().cancel);
     }
 
     #[test]

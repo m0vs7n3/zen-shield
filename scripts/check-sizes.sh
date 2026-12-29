@@ -35,8 +35,12 @@ if [[ ! -f "$BIN" ]]; then
   exit 1
 fi
 
-wasm_size=$(stat -c %s "$WASM")
-bin_size=$(stat -c %s "$BIN")
+file_size() {
+  stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
+}
+
+wasm_size=$(file_size "$WASM")
+bin_size=$(file_size "$BIN")
 
 fail=0
 
@@ -60,7 +64,7 @@ for xpi in \
   "$REPO_ROOT/extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi" \
   "$REPO_ROOT/extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi"; do
   if [[ -f "$xpi" ]]; then
-    xpi_size=$(stat -c %s "$xpi")
+    xpi_size=$(file_size "$xpi")
     xpi_kib=$(awk -v b="$xpi_size" 'BEGIN { printf "%.1f", b / 1024 }')
     echo "INFO XPI size: $(basename "$xpi") ${xpi_size} bytes (${xpi_kib} KiB)"
   else

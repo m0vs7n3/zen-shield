@@ -8,7 +8,7 @@ in Goal 2; slim is a pure WebExtension plus `zen-slim embed`.
 
 | Check | Command |
 | --- | --- |
-| JS suite (136 tests) | `node --test tests/js/*.test.mjs` or `npm test` |
+| JS suite (138 tests) | `node --test tests/js/*.test.mjs` or `npm test` |
 | JS/extension lint | `npm run lint` |
 | Rust suite | `PATH=/usr/bin:$PATH cargo test --workspace` |
 | Python/shell syntax | included in `repo-hygiene.test.mjs`; also `python3 -m py_compile scripts/*.py && bash -n scripts/*.sh` |
@@ -24,7 +24,7 @@ Automated JS inventory (all passing currently):
 
 - `tests/js/harness.mjs` — dependency-free vm loader, fake `browser`, DOM parser,
   fake clock, fake WASM/ABI protocol, native port/tab mocks.
-- `tests/js/shield-background.test.mjs` — 53 tests
+- `tests/js/shield-background.test.mjs` — 55 tests
 - `tests/js/shield-popup.test.mjs` — 26 tests
 - `tests/js/shield-wasm-bridge.test.mjs` — 8 tests
 - `tests/js/slim-baseline.test.mjs` — 35 tests
@@ -32,7 +32,7 @@ Automated JS inventory (all passing currently):
 - `tests/js/core-fixtures.test.mjs` — 2 tests
 
 Rust tests referenced below run under `PATH=/usr/bin:$PATH cargo test --workspace`
-(46 core, 3 wasm, 18 slim). Fixtures: `tests/fixtures/url_cleaner_cases.json`,
+(47 core, 3 wasm, 20 slim). Fixtures: `tests/fixtures/url_cleaner_cases.json`,
 `tests/fixtures/core_toggle_cases.json`.
 
 ## A. zen-shield background + core (schema 3)

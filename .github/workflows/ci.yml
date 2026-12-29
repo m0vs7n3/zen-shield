@@ -41,9 +41,6 @@ jobs:
       - name: Build zen-shield WASM
         run: cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release
 
-      - name: Check artifact sizes
-        run: bash scripts/check-sizes.sh
-
   js:
     name: JS, Packaging & Python Checks
     runs-on: ubuntu-latest
@@ -84,6 +81,9 @@ jobs:
         run: |
           bash scripts/package-shield.sh
           bash scripts/package-ext.sh
+
+      - name: Check artifact sizes
+        run: bash scripts/check-sizes.sh
 
       - name: Syntax-check shell and Python scripts
         run: |

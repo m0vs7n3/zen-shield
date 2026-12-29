@@ -859,7 +859,11 @@ describe("zen-shield background: DNS guard", () => {
     };
     const upd = await h.sendMessage({
       type: "updateConfig",
-      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+      patch: {
+        lan_block_dns_rebinding: false,
+        lan_block_cname_cloaking: false,
+        heuristic_learn_cname: false,
+      },
     });
     assert.equal(upd.ok, true);
     assert.equal(upd.data.config.lan_block_dns_rebinding, false);
@@ -938,7 +942,11 @@ describe("zen-shield background: DNS guard", () => {
     assert.equal(dnsDecisionCalls, 1, "core called on cache-miss path");
     await h.sendMessage({
       type: "updateConfig",
-      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+      patch: {
+        lan_block_dns_rebinding: false,
+        lan_block_cname_cloaking: false,
+        heuristic_learn_cname: false,
+      },
     });
     cancelNext = true; // would cancel if cached entry were still applied
     const res = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "cached-ignored" }));
@@ -965,7 +973,11 @@ describe("zen-shield background: DNS guard", () => {
     assert.equal(h.dnsCalls.length, 1);
     await h.sendMessage({
       type: "updateConfig",
-      patch: { lan_block_dns_rebinding: false, lan_block_cname_cloaking: false },
+      patch: {
+        lan_block_dns_rebinding: false,
+        lan_block_cname_cloaking: false,
+        heuristic_learn_cname: false,
+      },
     });
     const res = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "neg-off" }));
     assert.ok(!res || res.cancel !== true);
@@ -1535,5 +1547,99 @@ describe("zen-shield background: removed features and no polling", () => {
     await h.flush();
     assert.ok(h.clipboardCalls && h.clipboardCalls.includes("https://clean.test/path"), "clean URL copied");
     assert.ok(!h.notificationCalls, "no notifications created");
+  });
+
+  test("heuristic_learn_cname keeps DNS observation active when LAN DNS guard is off", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    let dnsDecisionCalls = 0;
+    let sawIsMainFrame = null;
+    withCore(h, {
+      on_dns_resolved: (req) => {
+        dnsDecisionCalls++;
+        sawIsMainFrame = req.is_main_frame;
+        return { ok: true, before_request: { cancel: false } };
+      },
+    });
+    h.dnsHandler = async () => ({
+      addresses: ["93.184.216.34"],
+      canonicalName: "sub.online-metrix.net.",
+    });
+    await h.sendMessage({
+      type: "updateConfig",
+      patch: {
+        lan_guard_enabled: false,
+        lan_block_dns_rebinding: false,
+        lan_block_cname_cloaking: false,
+        heuristic_enabled: true,
+        heuristic_learn_cname: true,
+      },
+    });
+    await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "cname-learn-only" }));
+    assert.equal(h.dnsCalls.length, 1, "dns.resolve runs for CNAME learning");
+    assert.equal(dnsDecisionCalls, 1, "core on_dns_resolved called for CNAME learning");
+    assert.equal(sawIsMainFrame, false, "subresource sends is_main_frame=false");
+  });
+
+  test("handleSiteAction pause/resume rolls back WASM config on storage failure and checks update_config ok", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const wasmConfigs = [];
+    let failUpdateConfig = false;
+    withCore(h, {
+      update_config: (req) => {
+        if (failUpdateConfig) return { ok: false, error: "wasm_reject" };
+        wasmConfigs.push(JSON.parse(JSON.stringify(req.config)));
+        return { ok: true };
+      },
+    });
+
+    // Fail storage.local.set during pause -> WASM must roll back to empty allowlist.
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async () => {
+      throw new Error("storage quota");
+    };
+    const pauseFail = await h.sendMessage({
+      type: "site",
+      action: "pause",
+      host: "site.test",
+    });
+    assert.equal(pauseFail.ok, false);
+    assert.equal(pauseFail.error.code, "config_failed");
+    assert.ok(wasmConfigs.length >= 2, "update_config called for apply and rollback");
+    assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, []);
+
+    // Restore storage, pause succeeds, then fail storage during resume -> rolls back to ["site.test"].
+    h.browser.storage.local.set = origSet;
+    const pauseOk = await h.sendMessage({
+      type: "site",
+      action: "pause",
+      host: "site.test",
+    });
+    assert.equal(pauseOk.ok, true);
+    assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, ["site.test"]);
+
+    h.browser.storage.local.set = async () => {
+      throw new Error("storage quota");
+    };
+    const resumeFail = await h.sendMessage({
+      type: "site",
+      action: "resume",
+      host: "site.test",
+    });
+    assert.equal(resumeFail.ok, false);
+    assert.equal(resumeFail.error.code, "config_failed");
+    assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, ["site.test"]);
+
+    // Restore storage, fail WASM update_config -> saveConfig throws and returns config_failed.
+    h.browser.storage.local.set = origSet;
+    failUpdateConfig = true;
+    const wasmFail = await h.sendMessage({
+      type: "site",
+      action: "resume",
+      host: "site.test",
+    });
+    assert.equal(wasmFail.ok, false);
+    assert.equal(wasmFail.error.code, "config_failed");
   });
 });
