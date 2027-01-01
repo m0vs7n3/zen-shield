@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::etld::{etld_plus_one, extract_host, is_third_party};
 
 /// Known hidden telemetry / fingerprinting CNAME targets blocked cross-site.
-/// Best-effort static list; novel CNAME cloaking targets are still learned by
-/// the heuristic learner when they reveal tracking behavior.
+///
+/// This is a curated static suffix list only: novel/unknown CNAME cloaking
+/// targets are neither guessed nor blocked. When `heuristic_learn_cname` is
+/// enabled, detections from this list promote the tracker eTLD+1 through the
+/// normal heuristic learner (documented limitation of v1.0).
 const BLOCKED_CNAME_SUFFIXES: &[&str] = &[
     "online-metrix.net", // LexisNexis ThreatMetrix
     "omtrdc.net",        // Adobe Analytics
@@ -78,14 +81,25 @@ pub fn is_private_or_loopback_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_private_or_loopback_v4(v4);
     }
+    let embed = |hi: u16, lo: u16| {
+        is_private_or_loopback_v4(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            (hi & 0xff) as u8,
+            (lo >> 8) as u8,
+            (lo & 0xff) as u8,
+        ))
+    };
+    // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in last 32 bits.
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return embed(seg[6], seg[7]);
+    }
+    // 6to4 2002::/16 -> embedded IPv4 in bits 16..48 (segments 1 and 2).
+    if seg[0] == 0x2002 {
+        return embed(seg[1], seg[2]);
+    }
     // IPv4-compatible ::a.b.c.d (non-zero, non-loopback)
-    if seg[0..6] == [0, 0, 0, 0, 0, 0] && (seg[6] != 0 || seg[7] != 0) {
-        return is_private_or_loopback_v4(Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        ));
+    if seg[..6] == [0, 0, 0, 0, 0, 0] && (seg[6] != 0 || seg[7] != 0) {
+        return embed(seg[6], seg[7]);
     }
     false
 }
@@ -356,6 +370,47 @@ mod tests {
         );
         assert_eq!(
             check_literal_request("https://evil.example.com/", "wss://[::1]:3000/sock"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+    }
+
+    #[test]
+    fn detects_nat64_and_6to4_embedded_private_ipv4() {
+        for h in [
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:0101",
+            "64:ff9b::0a00:0001",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "2002:7f00:0001::",
+            "2002:0a00:0001::1",
+            "2002:a9fe:a9fe::",
+            "2002:c0a8:0101::",
+            "2002:ac10:0001::",
+        ] {
+            assert!(
+                is_private_or_loopback_host(h),
+                "expected private embedded IPv4: {h}"
+            );
+        }
+        for pub_h in [
+            "64:ff9b::808:808",
+            "64:ff9b::1.1.1.1",
+            "2002:0808:0808::",
+            "2002:0101:0101::",
+        ] {
+            assert!(
+                !is_private_or_loopback_host(pub_h),
+                "expected public embedded IPv4: {pub_h}"
+            );
+        }
+        assert_eq!(
+            check_literal_request("https://evil.example/", "http://[64:ff9b::7f00:1]/"),
+            Some(LanBlockReason::PrivateLiteral)
+        );
+        assert_eq!(
+            check_literal_request("https://evil.example/", "http://[2002:7f00:0001::]/"),
             Some(LanBlockReason::PrivateLiteral)
         );
     }
