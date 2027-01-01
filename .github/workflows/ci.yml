@@ -35,11 +35,14 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build zen-slim release binary
-        run: cargo build --release --bin zen-slim
-
       - name: Build zen-shield WASM
         run: cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release
+
+      - name: Package shield extension
+        run: bash scripts/package-shield.sh
+
+      - name: Check artifact sizes
+        run: bash scripts/check-sizes.sh
 
   js:
     name: JS, Packaging & Python Checks
@@ -65,11 +68,10 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build WASM and zen-slim CLI for tests
+      - name: Build WASM for tests
         run: |
           cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release
           cp target/wasm32-unknown-unknown/wasm-release/zen_shield_wasm.wasm extensions/zen-shield-ext/zen_shield.wasm
-          cargo build --release --bin zen-slim
 
       - name: Lint JS
         run: npm run lint
@@ -77,10 +79,8 @@ jobs:
       - name: Run JS tests
         run: npm test
 
-      - name: Package extensions
-        run: |
-          bash scripts/package-shield.sh
-          bash scripts/package-ext.sh
+      - name: Package shield extension
+        run: bash scripts/package-shield.sh
 
       - name: Check artifact sizes
         run: bash scripts/check-sizes.sh
@@ -93,13 +93,14 @@ jobs:
       - name: Benchmark WASM latency
         run: node scripts/bench-latency.mjs
 
-      - name: Upload packaged XPI artifacts
+      - name: Generate benchmark charts
+        run: npm run charts
+
+      - name: Upload packaged XPI artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xpis
-          path: |
-            extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
-            extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi
+          name: xpi
+          path: extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
           if-no-files-found: error
 
   smoke:
@@ -110,15 +111,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download packaged XPI artifacts
+      - name: Download packaged XPI artifact
         uses: actions/download-artifact@v4
         with:
-          name: xpis
-          path: extensions
+          name: xpi
+          path: extensions/zen-shield-ext/dist
 
       - name: Install Firefox ESR
-        # Ubuntu's packaged Firefox ignores xpinstall.signatures.required in release
-        # mode; Mozilla's ESR tarball honors it for this throwaway sideload profile.
         run: |
           curl -fsSL --retry 3 \
             "https://download.mozilla.org/?product=firefox-esr-latest-ssl&os=linux64&lang=en-US" \

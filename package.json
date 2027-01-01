@@ -3,16 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Build, lint, and test tooling for zen-shield and zen-slim",
+  "description": "Build, lint, and test tooling for zen-shield",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=20.19"
   },
   "scripts": {
     "lint": "eslint extensions tests/js scripts/*.mjs",
-    "lint:ext": "npm run lint:ext:shield && npm run lint:ext:slim",
+    "lint:ext": "npm run lint:ext:shield",
     "lint:ext:shield": "web-ext lint --source-dir extensions/zen-shield-ext --ignore-files dist/** zen_shield.wasm",
-    "lint:ext:slim": "web-ext lint --source-dir extensions/zen-slim-ext --ignore-files dist/**",
     "test": "node --test tests/js/*.test.mjs",
     "visuals": "node scripts/render-visuals.mjs",
     "charts": "node scripts/render-charts.mjs"

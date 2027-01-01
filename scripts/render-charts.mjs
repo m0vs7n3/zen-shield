@@ -1,9 +1,6 @@
 #!/usr/bin/env node
 // Generate SVG benchmark charts from measured data (no external dependencies).
-// Inputs (committed):
-//   docs/benchmarks/latency.json  — `node scripts/bench-latency.mjs --n 1000 --json`
-//   docs/benchmarks/memory.json   — `python3 scripts/benchmark-zen.py --json-out ...` (optional)
-// Artifact sizes are read from the built files if present.
+// Input: docs/benchmarks/latency.json — `node scripts/bench-latency.mjs --n 1000 --json`
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +54,6 @@ function shell({ width, height, title, subtitle, body }) {
 `;
 }
 
-// ---- Latency chart -------------------------------------------------------
 const latencyPath = path.join(DATA, "latency.json");
 if (fs.existsSync(latencyPath)) {
   const lat = JSON.parse(fs.readFileSync(latencyPath, "utf8"));
@@ -72,15 +68,14 @@ if (fs.existsSync(latencyPath)) {
   const cases = lat.cases || [];
   const maxVal = Math.max(20, ...cases.map((c) => c.p95_us));
   const axisMax = Math.ceil(maxVal / 5) * 5;
-  const W = 1200,
-    H = 140 + cases.length * 72 + 108;
-  const x0 = 340,
-    x1 = 1090;
+  const W = 1200;
+  const H = 140 + cases.length * 72 + 108;
+  const x0 = 340;
+  const x1 = 1090;
   const scale = (v) => x0 + ((x1 - x0) * v) / axisMax;
-  const ticks = 5;
   let body = "";
-  for (let i = 0; i <= ticks; i++) {
-    const v = (axisMax * i) / ticks;
+  for (let i = 0; i <= 5; i++) {
+    const v = (axisMax * i) / 5;
     const x = scale(v);
     body += `<line x1="${x}" y1="164" x2="${x}" y2="${164 + cases.length * 72}" stroke="#ffffff" stroke-opacity="0.07"/>`;
     body += `<text x="${x}" y="${164 + cases.length * 72 + 22}" fill="#7c8aa0" font-size="11" text-anchor="middle">${f1(v)} µs</text>`;
@@ -90,16 +85,13 @@ if (fs.existsSync(latencyPath)) {
     const label = names[c.name] || c.name;
     body += `<text x="56" y="${y + 12}" fill="#e2e8f0" font-size="14" font-weight="600">${esc(label)}</text>`;
     body += `<text x="56" y="${y + 31}" fill="#7c8aa0" font-size="11">${esc(c.name)}</text>`;
-    // p50 bar
     const w50 = Math.max(2, scale(c.p50_us) - x0);
     body += `<rect x="${x0}" y="${y - 2}" width="${w50}" height="15" rx="4" fill="url(#emerald)" opacity="0.92"/>`;
     body += `<text x="${x0 + w50 + 8}" y="${y + 10}" fill="#a7f3d0" font-size="12" font-weight="700">${f1(c.p50_us)} µs</text>`;
-    // p95 bar
     const w95 = Math.max(2, scale(c.p95_us) - x0);
     body += `<rect x="${x0}" y="${y + 17}" width="${w95}" height="11" rx="4" fill="url(#sky)" opacity="0.9"/>`;
     body += `<text x="${x0 + w95 + 8}" y="${y + 27}" fill="#bae6fd" font-size="11">${f1(c.p95_us)} µs</text>`;
   });
-  // legend
   const ly = H - 26;
   body += `<rect x="56" y="${ly - 10}" width="14" height="10" rx="3" fill="url(#emerald)"/><text x="76" y="${ly}" fill="#cbd5e1" font-size="12">p50</text>`;
   body += `<rect x="120" y="${ly - 10}" width="14" height="10" rx="3" fill="url(#sky)"/><text x="140" y="${ly}" fill="#cbd5e1" font-size="12">p95</text>`;
@@ -115,7 +107,6 @@ if (fs.existsSync(latencyPath)) {
   console.log("wrote docs/assets/bench-latency.svg");
 }
 
-// ---- Footprint chart -----------------------------------------------------
 function sizeOf(p) {
   try {
     return fs.statSync(p).size;
@@ -129,38 +120,24 @@ const artifacts = [
     value: sizeOf(path.join(REPO, "extensions/zen-shield-ext/zen_shield.wasm")),
     note: "zen_shield.wasm · budget 230 KiB",
     color: "#34d399",
+    exactNote: "The core engine that inspects every request.",
   },
   {
     label: "Zen Shield addon",
-    value: sizeOf(
-      path.join(REPO, "extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi")
-    ),
+    value: sizeOf(path.join(REPO, "extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi")),
     note: "XPI · extension + engine",
     color: "#2dd4bf",
-  },
-  {
-    label: "Zen Slim addon",
-    value: sizeOf(
-      path.join(REPO, "extensions/zen-slim-ext/dist/zen-slim@neonbrowser.org.xpi")
-    ),
-    note: "XPI · pure WebExtension",
-    color: "#38bdf8",
-  },
-  {
-    label: "zen-slim CLI",
-    value: sizeOf(path.join(REPO, "target/release/zen-slim")),
-    note: "Rust profile embedder · 0 daemons",
-    color: "#818cf8",
+    exactNote: "Installable MV2 extension built from this repo.",
   },
 ].filter((a) => a.value != null);
 
 if (artifacts.length) {
-  const W = 1200,
-    H = 472;
-  const tileW = 252,
-    gap = 18,
-    xStart = 56,
-    yTop = 176;
+  const W = 1200;
+  const H = 430;
+  const tileW = 390;
+  const gap = 24;
+  const xStart = 170;
+  const yTop = 176;
   let body = "";
   artifacts.forEach((a, i) => {
     const x = xStart + i * (tileW + gap);
@@ -176,11 +153,10 @@ if (artifacts.length) {
     body += `<text x="${x + 22}" y="${yTop + 120}" fill="#7c8aa0" font-size="11">${esc(a.note)}</text>`;
     body += `<text x="${x + 22}" y="${yTop + 150}" fill="#64748b" font-size="11">${exact}</text>`;
   });
-  const removedX = xStart;
-  body += `<g><rect x="${removedX}" y="${yTop + 208}" width="${W - 112}" height="58" rx="14" fill="#0f1a18" stroke="#34d399" stroke-opacity="0.25"/>`;
-  body += `<circle cx="${removedX + 30}" cy="${yTop + 237}" r="7" fill="#34d399"/>`;
-  body += `<text x="${removedX + 50}" y="${yTop + 232}" fill="#e2e8f0" font-size="14" font-weight="650">No native host, no experiment API, no privileged daemon, no telemetry.</text>`;
-  body += `<text x="${removedX + 50}" y="${yTop + 252}" fill="#7c8aa0" font-size="12">The former power companion stack was removed: zen-slim is a 10 KiB pure WebExtension embedded via prefs + XPI.</text></g>`;
+  body += `<g><rect x="170" y="${yTop + 208}" width="1012" height="58" rx="14" fill="#0f1a18" stroke="#34d399" stroke-opacity="0.25"/>`;
+  body += `<circle cx="200" cy="${yTop + 237}" r="7" fill="#34d399"/>`;
+  body += `<text x="220" y="${yTop + 232}" fill="#e2e8f0" font-size="14" font-weight="650">No telemetry. No native host. No content scripts.</text>`;
+  body += `<text x="220" y="${yTop + 252}" fill="#7c8aa0" font-size="12">Everything runs locally in a single MV2 extension: webRequest filtering, URL cleaning, learning and site-data tools.</text></g>`;
   const svg = shell({
     width: W,
     height: H,
@@ -190,70 +166,4 @@ if (artifacts.length) {
   });
   fs.writeFileSync(path.join(ASSETS, "bench-sizes.svg"), svg);
   console.log("wrote docs/assets/bench-sizes.svg");
-}
-
-// ---- Memory chart (optional, from benchmark-zen.py JSON) -----------------
-const memPath = path.join(DATA, "memory.json");
-if (fs.existsSync(memPath)) {
-  const mem = JSON.parse(fs.readFileSync(memPath, "utf8"));
-  const scenarios = mem.scenarios || {};
-  const rows = Object.entries(scenarios).filter(
-    ([, v]) => v && v.stock && v.slim && typeof v.stock.total_mib === "number"
-  );
-  if (rows.length) {
-    const W = 1200,
-      H = 178 + rows.length * 96 + 66;
-    const maxV = Math.max(
-      100,
-      ...rows.map(([, v]) => Math.max(v.stock.total_mib, v.slim.total_mib))
-    );
-    const axisMax = Math.ceil(maxV / 200) * 200;
-    const x0 = 286,
-      x1 = 1090;
-    const sc = (v) => x0 + ((x1 - x0) * v) / axisMax;
-    const labels = {
-      idle: "Idle · 1 blank tab",
-      churn: "Churn · 10 active tabs",
-      mixed: "Mixed · 2 heavy + 8 light",
-      privacy: "Proxy lab · memory load",
-    };
-    let body = "";
-    // Legend
-    body += `<rect x="792" y="144" width="14" height="10" rx="3" fill="#64748b"/><text x="812" y="153" fill="#94a3b8" font-size="12">stock</text>`;
-    body += `<rect x="874" y="144" width="14" height="10" rx="3" fill="#34d399"/><text x="894" y="153" fill="#94a3b8" font-size="12">slim-embedded</text>`;
-    for (let i = 0; i <= 4; i++) {
-      const v = (axisMax * i) / 4;
-      const x = sc(v);
-      body += `<line x1="${x}" y1="170" x2="${x}" y2="${170 + rows.length * 96}" stroke="#ffffff" stroke-opacity="0.07"/>`;
-      body += `<text x="${x}" y="${170 + rows.length * 96 + 22}" fill="#7c8aa0" font-size="11" text-anchor="middle">${Math.round(v)} MiB</text>`;
-    }
-    rows.forEach(([name, v], idx) => {
-      const y = 186 + idx * 96;
-      const delta = v.slim.total_mib - v.stock.total_mib;
-      const sign = delta <= 0 ? "−" : "+";
-      body += `<text x="56" y="${y + 14}" fill="#e2e8f0" font-size="15" font-weight="650">${esc(labels[name] || name)}</text>`;
-      body += `<text x="56" y="${y + 34}" fill="#7c8aa0" font-size="11">Total PSS + SwapPss · lower is better</text>`;
-      const w1 = Math.max(2, sc(v.stock.total_mib) - x0);
-      body += `<rect x="${x0}" y="${y}" width="${w1}" height="17" rx="5" fill="#64748b"/>`;
-      body += `<text x="${x0 + w1 + 8}" y="${y + 13}" fill="#cbd5e1" font-size="12" font-weight="600">${f1(v.stock.total_mib)} MiB</text>`;
-      const w2 = Math.max(2, sc(v.slim.total_mib) - x0);
-      body += `<rect x="${x0}" y="${y + 25}" width="${w2}" height="17" rx="5" fill="url(#emerald)"/>`;
-      body += `<text x="${x0 + w2 + 8}" y="${y + 38}" fill="#a7f3d0" font-size="12" font-weight="700">${f1(v.slim.total_mib)} MiB  (${sign}${Math.abs(delta).toFixed(1)} MiB, ${((delta / v.stock.total_mib) * 100).toFixed(1)}%)</text>`;
-    });
-    const foot =
-      "Local synthetic run · Zen 1.28b · dev machine (10 logical CPUs, 14 GiB RAM) · single run per arm ·";
-    const foot2 =
-      "the slim arm embeds the balanced user.js preset + 10 KiB zen-slim extension, so the delta combines preset + extension.";
-    body += `<text x="56" y="${H - 38}" fill="#7c8aa0" font-size="11">${esc(foot)}</text>`;
-    body += `<text x="56" y="${H - 22}" fill="#7c8aa0" font-size="11">${esc(foot2)}</text>`;
-    const svg = shell({
-      width: W,
-      height: H,
-      title: "zen-slim-embedded Zen memory",
-      subtitle: "Stock Zen 1.28b vs a profile embedded with zen-slim (balanced user.js preset + 10 KiB extension). Same settle + CPU windows.",
-      body,
-    });
-    fs.writeFileSync(path.join(ASSETS, "bench-memory.svg"), svg);
-    console.log("wrote docs/assets/bench-memory.svg");
-  }
 }

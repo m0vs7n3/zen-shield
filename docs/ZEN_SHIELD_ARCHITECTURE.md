@@ -1,9 +1,6 @@
 # Architecture
 
-Two small products, one shared design system, no server or daemon:
-
-- **zen-shield**: MV2 WebExtension + Rust → WebAssembly privacy engine. Every privacy/security module and sub-option is configurable.
-- **zen-slim**: 10 KiB pure-WebExtension tab sleeper + a Rust CLI (`zen-slim embed`) that installs it and a conservative memory preset into a Zen profile's `user.js` and `extensions/`.
+`zen-shield` is one MV2 WebExtension plus a Rust → WebAssembly engine. Everything runs locally; there is no server component, native host or content script.
 
 ```text
 crates/zen-shield-core/   # Pure Rust library, #![forbid(unsafe_code)], no regex crate
@@ -14,14 +11,10 @@ crates/zen-shield-core/   # Pure Rust library, #![forbid(unsafe_code)], no regex
   src/headers.rs          # Sec-GPC, origin-only Referer trim
   src/engine.rs           # ShieldEngine JSON dispatcher (Serde), config gates, stats
 crates/zen-shield-wasm/   # cdylib ABI: alloc(len) -> ptr, dealloc(ptr,len), shield_call(ptr,len) -> u64
-crates/zen-slim/          # CLI: embed / revert / audit + user.js presets (no host, no /proc code)
-extensions/zen-shield-ext/  # MV2 shield extension (background.js, wasm_bridge.js, popup.*)
-extensions/zen-slim-ext/    # MV2 tab sleeper (background.js, popup.*; tabs/alarms/storage only)
+extensions/zen-shield-ext/# MV2 extension (background.js, wasm_bridge.js, popup.*, manifest.json)
 ```
 
-## zen-shield
-
-### Request pipeline (blocking `webRequest`, MV2)
+## Request pipeline (blocking `webRequest`, MV2)
 
 ```mermaid
 flowchart LR
@@ -53,43 +46,20 @@ flowchart LR
 - **Site data:** wipe and burn-on-close use `browser.browsingData.remove({hostnames:[host]}, {cookies, localStorage, indexedDB, serviceWorkers})`; success is reported only after the call resolves. `F9` clears cache and reloads the active HTTP(S) tab. Copy Clean URL is a context-menu action.
 - **UI messaging:** `{ok:true,data}` / `{ok:false,error:{code,message}}`; `getState`, `updateConfig`, `resetConfig`, `site {pause|resume|wipe|clearCache}`, `setDomainOverride`, `retry`. Refresh is event-driven (storage/tabs/focus); no polling.
 
-### Shield popup
+## Popup
 
-360 px, zero framework, unified light/dark tokens (see README/previous design tokens), `color-scheme: light dark`, WCAG AA contrast, focus-visible outlines, ≥32 px targets, `aria-live` status footer. Tabs: **Overview** (site card, stats, domain rules) and **Settings** (grouped cards for every config key, parent/child disabling with reasons, reset confirmation). The popup never uses inline scripts or external assets.
-
-## zen-slim
-
-### Extension (`zen-slim-ext`, pure WebExtension)
-
-- Permissions: `tabs`, `alarms`, `storage`. No experiment APIs, no native messaging, no external messaging.
-- Config (`storage.local` key `config`, schema 3): `enabled` (true), `autoDiscardHidden` (true), `idleHiddenMinutes` (60, clamp 15–720), `protectPinned` (true), `protectAudible` (true), `allowlistHosts` ([]). Older schema values are preserved; missing fields take defaults.
-- A 5-minute alarm discards eligible background tabs (`!active`, `!discarded`, HTTP(S) only, not pinned/audible if protected, host not allowlisted exact-or-subdomain, `lastAccessed` older than `idleHiddenMinutes`) using `browser.tabs.discard` only when `enabled && autoDiscardHidden`.
-- Manual `action: freezeHidden` (alias `freezeOther`) uses the same eligibility. `getState` returns real tab counts (`total`, `sleeping`, `eligible`) and `lastAction`; `updateConfig` reports `storage_failed` if persistence fails.
-- Popup: header status pill ("Sleeping tabs" / "Paused"), real Total/Sleeping/Eligible tiles, "Freeze background tabs", settings (enable, idle sleep toggle + minutes, protect pinned/audible, allowlist), explicit Save with dirty tracking, `aria-live` footer. No memory gauges or telemetry.
-
-### Zen profile embedding (`zen-slim` Rust CLI)
-
-- `zen-slim embed [--profile PATH] [--preset balanced|aggressive] [--with-shield] [--xpi PATH] [--shield-xpi PATH] [--dry-run]` (`apply` alias).
-- Profile resolution: `--profile` → `ZEN_PROFILE_DIR` → `profiles.ini` in `~/.config/zen`, `~/.var/app/app.zen_browser.zen/.config/zen`, `~/snap/zen-browser/current/.config/zen` (prefers `Default=1` or first with `prefs.js`).
-- Writes/updates a marked managed block in `<profile>/user.js`: preset prefs (`balanced` default; `aggressive` also trims Zen animations), optional native privacy prefs with `--with-shield`, plus local-install prefs (`xpinstall.signatures.required=false`, `extensions.autoDisableScopes=0`). No `extensions.experiments.enabled`.
-- Copies `zen-slim@neonbrowser.org.xpi` (and `zen-shield@neonbrowser.org.xpi` with `--with-shield`) into `<profile>/extensions/`.
-- `revert` strips only the managed block from the current `user.js` (unrelated edits preserved; malformed unterminated block is left intact), removes copied XPIs, and best-effort cleans legacy power-companion artifacts (`~/.mozilla/native-messaging-hosts/zen_slim_host.json`, `~/.local/libexec/zen-slim-host`).
-- `audit` prints profile path, managed-block presence, and installed extensions.
-
-There is **no native host, no `/proc` reader, no experiment API, and no power companion** in the current tree.
+360 px, zero framework, unified light/dark tokens (`#0b0f16`/`#34d399` dark; light pair), `color-scheme: light dark`, WCAG AA contrast, focus-visible outlines, ≥32 px targets, `aria-live` status footer. Tabs: **Overview** (site card, stats, domain rules) and **Settings** (grouped cards for every config key, parent/child disabling with reasons, reset confirmation). No inline scripts or external assets.
 
 ## Verification and benchmarks
 
-- Rust: `cargo test --workspace` (core config/toggles/URL/LAN/heuristic tests, WASM ABI tests, CLI embed/revert/profile tests).
-- JS: `npm test` runs `node --test tests/js/*.test.mjs` in a VM harness with fake `browser` APIs and DOM; covers background pipelines, popup controls/gating, ABI bridge, slim baseline, repo/packaging hygiene. `tests/QA_MATRIX.md` maps findings to checks.
-- Browser smoke: `scripts/smoke-zen.py` sideloads packaged XPIs into a throwaway HOME/profile, launches headless Zen or Firefox ESR, verifies addons active and no extension JS errors.
-- Latency: `scripts/bench-latency.mjs` (6 cases, `--json`) → `docs/benchmarks/latency.json` → `scripts/render-charts.mjs` → `docs/assets/bench-latency.svg`.
-- Memory: `scripts/benchmark-zen.py` runs stock vs slim-embedded profile inside an isolated temp HOME/profile (no real profile touched), with `--json-out`; results are local synthetic observations.
-- Visuals: `scripts/render-visuals.mjs` screenshots the real popups with mocked state (Chromium + playwright-core) and composes `docs/assets/showcase.png`.
+- Rust: `cargo test --workspace` (core config/toggles/URL/LAN/heuristic tests, WASM ABI tests).
+- JS: `npm test` runs `node --test tests/js/*.test.mjs` in a VM harness with fake `browser` APIs and DOM; covers background pipeline, popup controls/gating, ABI bridge and repo hygiene. `tests/QA_MATRIX.md` maps requirements to checks.
+- Browser smoke: `scripts/smoke-zen.py` sideloads the packaged XPI into a throwaway HOME/profile, launches headless Zen or Firefox ESR, verifies the addon is active and no extension JS errors appear.
+- Latency: `scripts/bench-latency.mjs` (6 cases, `--json`) → `docs/benchmarks/latency.json` → `scripts/render-charts.mjs` → `docs/assets/bench-latency.svg` and `bench-sizes.svg`.
+- Visuals: `scripts/render-visuals.mjs` screenshots the real popup with mocked state (Chromium + playwright-core) and composes `docs/assets/showcase.png`.
 
 ## Known limitations
 
 - DNS/CNAME guard is best effort (first-seen hostname fails open after the configured wait; static CNAME suffix list; in-memory cache).
 - URL cleaning/tracker learning are heuristics; **Pause on this site** is the escape hatch.
-- Embedding unsigned local add-ons requires `xpinstall.signatures.required=false` + `extensions.autoDisableScopes=0` for that profile; this weakens add-on signature enforcement for the whole profile.
-- The `balanced`/`aggressive` user.js presets change real Zen/Firefox memory/telemetry prefs; review them with `--dry-run` and revert with `zen-slim revert`.
+- Unsigned local installs require `xpinstall.signatures.required=false` + `extensions.autoDisableScopes=0` for that profile.

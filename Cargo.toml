@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/zen-slim",
     "crates/zen-shield-core",
     "crates/zen-shield-wasm",
 ]

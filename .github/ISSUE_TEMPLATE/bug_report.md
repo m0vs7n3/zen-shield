@@ -1,27 +1,26 @@
 ---
-name: Bug Report
-about: Report a bug, false positive, or broken site in zen-shield or zen-slim
-title: "[Bug]: "
+name: Bug report
+about: Report a bug, false positive, or broken site in zen-shield
+title: ""
 labels: bug
+assignees: ""
 ---
 
-## Summary
-A concise description of what happened.
-
 ## Environment
-- Component: `zen-shield` / `zen-slim` / both
-- Version or commit:
-- Zen Browser version:
-- OS / architecture:
+- zen-shield version/commit:
+- Zen Browser / Firefox version:
+- OS:
 
-## Steps to Reproduce
-1. ...
-2. ...
-3. ...
+## What happened
+<!-- What did you expect vs what happened? -->
 
-## Expected vs Actual Behavior
-- **Expected:**
-- **Actual:**
+## Steps to reproduce
+1.
+2.
 
-## Logs / Screenshots (Optional)
-Please redact personal profile paths, tokens, or private URLs before attaching.
+## Site affected (if any)
+- URL / domain:
+- Does pausing zen-shield on this site fix it? yes/no
+
+## Diagnostics
+<!-- Popup > Settings > Copy diagnostics, or config/export if available. Never paste cookies or tokens. -->

@@ -1,4 +1,4 @@
-// Dependency-free test harness for the zen-shield / zen-slim extensions.
+// Dependency-free test harness for the zen-shield extension.
 // Provides a vm loader with a configurable fake `browser` API, a tiny DOM
 // implementation (parsed from the real popup HTML), a deterministic fake
 // clock, and a fake WASM/protocol backend so background.js can be exercised
@@ -13,8 +13,6 @@ import { webcrypto } from "node:crypto";
 
 export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const SHIELD_EXT = path.join(REPO, "extensions/zen-shield-ext");
-export const SLIM_EXT = path.join(REPO, "extensions/zen-slim-ext");
-export const SLIM_POWER_EXT = path.join(REPO, "extensions/zen-slim-power-ext");
 
 function withRealTimeout(promise, ms, label) {
   if (!ms) return Promise.resolve(promise);
@@ -1217,7 +1215,6 @@ export function createHarness(options = {}) {
     currentWindowId: options.currentWindowId || 1,
     tabs: clone(options.tabs || []),
     storage: clone(options.storage || options.initialStorage || {}),
-    powerExt: options.powerExt || null,
     externalHandlers: options.externalHandlers || {},
     nativeHost: options.nativeHost || null,
     document: null,
@@ -1229,12 +1226,8 @@ export function createHarness(options = {}) {
       manifest.browser_specific_settings.gecko &&
       manifest.browser_specific_settings.gecko.id) ||
     "";
-  harness.defaultExternalSender =
-    manifestGeckoId === "zen-slim@neonbrowser.org"
-      ? { id: "zen-slim-power@neonbrowser.org" }
-      : manifestGeckoId === "zen-slim-power@neonbrowser.org"
-        ? { id: "zen-slim@neonbrowser.org" }
-        : { id: "test-sender@example" };
+  void manifestGeckoId;
+  harness.defaultExternalSender = { id: "test-sender@example" };
 
   // Sorted storage keys helpers -------------------------------------------------
   const storage = harness.storage;
@@ -1330,7 +1323,7 @@ export function createHarness(options = {}) {
     const msgListeners = eventRegistry(harness);
     const discListeners = eventRegistry(harness);
     const port = {
-      name: name || "zen_slim_host",
+      name: name || "native_host",
       _closed: false,
       _msg: msgListeners,
       _disc: discListeners,
@@ -1455,12 +1448,6 @@ export function createHarness(options = {}) {
         harness.runtimeSendMessageCalls.push({ to: dest, msg: clone(msg) });
         harness.queriedTabs.push({ kind: "sendMessage", to: dest, msg: clone(msg) });
         let target = harness.externalHandlers && harness.externalHandlers[dest];
-        if (!target && harness.powerExt && dest === "zen-slim-power@neonbrowser.org") {
-          target = harness.powerExt;
-        }
-        if (options.powerExtEnabled === false && dest === "zen-slim-power@neonbrowser.org") {
-          target = null;
-        }
         if (!target) {
           return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
         }
@@ -1722,7 +1709,6 @@ export function createHarness(options = {}) {
     webNavigation: options.webNavigation || undefined,
     idle: options.idle || { onStateChanged: eventRegistry(harness), queryState: async () => "active" },
   };
-  if (options.zenSlimEngine !== undefined) baseBrowser.zenSlimEngine = options.zenSlimEngine;
   if (options.browserExtra && typeof options.browserExtra === "object") Object.assign(baseBrowser, options.browserExtra);
 
   const accessed = harness.accessedBrowserProps;
@@ -2176,20 +2162,6 @@ export function createHarness(options = {}) {
 export async function loadShieldBackground(options = {}) {
   const h = createHarness({ extDir: SHIELD_EXT, ...options });
   await h.load(["wasm_bridge.js", "background.js"]);
-  await h.flush();
-  return h;
-}
-
-export async function loadSlimBackground(options = {}) {
-  const h = createHarness({ extDir: SLIM_EXT, ...options });
-  await h.load(["background.js"]);
-  await h.flush();
-  return h;
-}
-
-export async function loadPowerBackground(options = {}) {
-  const h = createHarness({ extDir: SLIM_POWER_EXT, ...options });
-  await h.load(["background.js"]);
   await h.flush();
   return h;
 }

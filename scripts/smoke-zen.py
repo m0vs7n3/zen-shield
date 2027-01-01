@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Headless smoke test: load built unsigned XPIs into a throwaway profile.
 
-Creates a temporary HOME + profile, sideloads the packaged zen-shield and
-zen-slim XPIs, writes the prefs required for local unsigned profile installs
+Creates a temporary HOME + profile, sideloads the packaged zen-shield XPI,
+writes the prefs required for local unsigned profile installs
 into user.js, launches the browser headless on about:blank for ~20 s, then
 verifies:
 
@@ -29,7 +29,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SHIELD_ID = "zen-shield@neonbrowser.org"
-SLIM_ID = "zen-slim@neonbrowser.org"
 
 XPI_PATHS = {
     SHIELD_ID: REPO_ROOT
@@ -37,11 +36,6 @@ XPI_PATHS = {
     / "zen-shield-ext"
     / "dist"
     / f"{SHIELD_ID}.xpi",
-    SLIM_ID: REPO_ROOT
-    / "extensions"
-    / "zen-slim-ext"
-    / "dist"
-    / f"{SLIM_ID}.xpi",
 }
 
 BASE_PREFS = [
@@ -120,13 +114,11 @@ def load_addons(extensions_json: Path) -> list[dict]:
 
 EXT_MARKERS = [
     SHIELD_ID,
-    SLIM_ID,
     "moz-extension://",
     "background.js",
     "wasm_bridge.js",
     "popup.js",
     "zen-shield",
-    "zen-slim",
 ]
 ERROR_TOKENS = [
     "javascript error",
@@ -184,14 +176,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     browser = resolve_browser(args.browser)
-    expected = [SHIELD_ID, SLIM_ID]
+    expected = [SHIELD_ID]
 
     for addon_id in expected:
         xpi = XPI_PATHS[addon_id]
         if not xpi.is_file():
             print(f"FAIL: missing packaged XPI for {addon_id}: {xpi}", file=sys.stderr)
             print(
-                "      Run ./scripts/package-shield.sh and ./scripts/package-slim.sh first.",
+                "      Run ./scripts/package-shield.sh first.",
                 file=sys.stderr,
             )
             return 1
@@ -227,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             "about:blank",
         ]
 
-        print("=== zen-shield / zen-slim headless smoke test ===")
+        print("=== zen-shield headless smoke test ===")
         print(f"browser: {browser}")
         print(f"profile: {profile}")
         print(f"expected addons: {', '.join(expected)}")
