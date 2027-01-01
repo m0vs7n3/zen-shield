@@ -48,7 +48,7 @@
 | | Reset learned (clears learned tracker data, keeps manual rules) | — | — |
 | | Clear cache & reload (`F9`, or header button) | — | — |
 | | Copy clean URL (link/page context menu) | — | — |
-| Settings | Sites lists: paused sites + burn-on-close sites (add/remove) | `allowlist_hosts`, `burn_on_close_hosts` | empty |
+| Settings | Sites lists: paused sites + burn-on-close sites (add/remove, max 256 hosts each) | `allowlist_hosts`, `burn_on_close_hosts` | empty |
 | | Export settings (JSON) / Import settings (validated, atomic) | — | — |
 | | Copy diagnostics (counts/versions only, never hosts or URLs) | — | — |
 | | Reset all settings (settings + sites lists; learned data kept) | — | — |
@@ -112,6 +112,8 @@ More detail: [docs/ZEN_SHIELD_ARCHITECTURE.md](docs/ZEN_SHIELD_ARCHITECTURE.md).
 - **CNAME cloaking uses a curated static suffix list.** Detection matches known cloaking suffixes; it does not guess arbitrary CNAMEs or perform live DNS CNAME-chain analysis. When a known cloak is detected and "Learn from detected CNAME cloaking" is on, zen-shield learns the tracker's canonical eTLD+1 (not the first-party victim site); with learning off it still blocks the detected cloak. Unknown cloaking setups can be missed.
 - **DNS/LAN guard is a WebExtension filter, not a firewall.** A first-seen hostname with no cached answer cannot be blocked: the guard waits up to `dns_timeout_ms` (25 ms default, single-flight), fails open, and blocks later requests once the answer is cached (positive 5 min, negative 60 s). Timed-out or failed lookups are not negatively cached, so the next request retries. Direct address-bar navigation to private addresses is allowed; main-frame checks apply to requests with a public initiator; LAN blocking covers private/reserved IPv4 and IPv6 forms including NAT64 and 6to4.
 - **Site data wipe is best effort.** "Clear site data" removes cookies, localStorage and IndexedDB, service workers via `browsingData.remove` for the host and matching open-tab subdomains, then attempts script-based cleanup of localStorage, sessionStorage, Cache API and IndexedDB on currently open matching tabs. Cache API/OPFS entries on closed tabs and non-scriptable pages are not guaranteed to be cleared. "Clear cookies & storage" is not a promise to erase every browser cache.
+- **Clean URL targets are validated.** Parameters and redirectors are only rewritten for main-frame `GET` navigation, and the resulting target must be `http`/`https` with an unambiguous, public host. Ambiguous hosts (percent-encoded, userinfo-bearing or backslash forms) and private/reserved targets — including redirectors pointing at loopback/link-local/CIDR addresses — are cancelled with `unsafe_redirect` instead of redirecting.
+- **Pause fully disables protection on that site**, including Global Privacy Control, Referer trimming, cookie stripping and URL cleaning; it is not a block-only pause. Paused and burn-on-close lists are capped at 256 hosts each (subdomains match).
 - **No ad-block lists, no fingerprint spoofing, no content scripts.** URL cleaning and tracker learning are heuristics — use **Pause on this site** (or the Sites list) if a site breaks.
 - **Main-frame Block cancels navigation.** A domain with effective state Block cancels main-frame navigations to that host; allowlisted main-frame targets skip all shield actions.
 - **WASM init is bounded at 2 s**; if it fails, requests pass through unchanged and the popup shows "Protection unavailable — Retry". A corrupt or oversized stored snapshot is dropped and init retries without it.
