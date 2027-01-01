@@ -180,7 +180,8 @@ const payloadBuilders = {
     cmd: "on_before_request",
     url: `https://shop.example.com/product/123?utm_source=newsletter&fbclid=xyz&color=blue&cid=k9f2m7x4q1z6w5n0b8v2&v=${i % 7}`,
     origin_url: "https://news.example.com/article/7",
-    is_main_frame: false,
+    is_main_frame: true,
+    method: "GET",
     now_ms: BASE_NOW_MS + i * 10,
   }),
   on_before_request_plain: (i) => ({
@@ -239,6 +240,24 @@ const payloadBuilders = {
     now_ms: BASE_NOW_MS + i * 10,
   }),
 };
+
+// Verify the clean-URL benchmark case actually exercises URL cleaning
+// (main-frame GET must yield a redirect_url), so the latency number is real.
+{
+  const probe = shieldCallSync(payloadBuilders.on_before_request_clean_url(0));
+  const decision = probe && probe.ok === true ? probe.before_request : null;
+  if (!decision || typeof decision.redirect_url !== "string" || decision.redirect_url.length === 0) {
+    console.error(
+      "error: on_before_request_clean_url case did not produce a redirect_url; " +
+        "expected is_main_frame:true GET URL cleaning response",
+    );
+    process.exit(1);
+  }
+  if (decision.redirect_url === payloadBuilders.on_before_request_clean_url(0).url) {
+    console.error("error: on_before_request_clean_url redirect_url is unchanged from input URL");
+    process.exit(1);
+  }
+}
 
 // Warm up JS/WASM state without recording numbers.
 for (const build of Object.values(payloadBuilders)) {

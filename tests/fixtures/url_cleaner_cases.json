@@ -58,6 +58,30 @@
       "changed": false,
       "bypassed": true,
       "rust_test": "oauth_bypass_matches_whole_path_segments"
+    },
+    {
+      "name": "google_redirector_unwrapped_and_cleaned",
+      "input": "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fpage%3Futm_source%3Dx%26keep%3D1&sa=D",
+      "cleaned": "https://example.com/page?keep=1",
+      "changed": true,
+      "unwrapped": true,
+      "rust_test": "unwraps_redirectors_and_cleans_target"
+    },
+    {
+      "name": "signed_url_bypassed",
+      "input": "https://cdn.example/file?X-Amz-Signature=deadbeef&utm_source=keep&keep=1",
+      "cleaned": "https://cdn.example/file?X-Amz-Signature=deadbeef&utm_source=keep&keep=1",
+      "changed": false,
+      "bypassed": true,
+      "rust_test": "bypasses_oauth_sso_and_signed_urls"
+    },
+    {
+      "name": "redirector_unwrap_disabled_untouched",
+      "input": "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fpage&utm_source=keep",
+      "cleaned": "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fpage&utm_source=keep",
+      "changed": false,
+      "unwrapped": false,
+      "rust_test": "redirector_strip_and_unwrap_combinations"
     }
   ]
 }

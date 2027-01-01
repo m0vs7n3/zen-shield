@@ -15,6 +15,10 @@ describe("core fixture expectations", () => {
       "amazon_th_variant_kept",
       "spotify_subdomain_strips_si",
       "authorized_dealers_path_not_bypassed",
+      "oauth_exact_segment_bypassed",
+      "google_redirector_unwrapped_and_cleaned",
+      "signed_url_bypassed",
+      "redirector_unwrap_disabled_untouched",
     ]) {
       assert.ok(names.has(required), `fixture case missing: ${required}`);
     }
@@ -28,7 +32,25 @@ describe("core fixture expectations", () => {
         rust.includes(`fn ${c.rust_test}(`),
         `Rust test ${c.rust_test} for fixture case ${c.name} is present`
       );
+      if (c.changed) {
+        assert.notEqual(c.cleaned, c.input, `${c.name}: changed case must change URL`);
+      } else {
+        assert.equal(c.cleaned, c.input, `${c.name}: unchanged case must preserve URL`);
+      }
     }
+    const byName = new Map(fixture.cases.map((c) => [c.name, c]));
+    assert.equal(
+      byName.get("google_redirector_unwrapped_and_cleaned").cleaned,
+      "https://example.com/page?keep=1",
+      "redirector target is unwrapped and tracking params stripped"
+    );
+    assert.equal(byName.get("google_redirector_unwrapped_and_cleaned").unwrapped, true);
+    assert.equal(byName.get("redirector_unwrap_disabled_untouched").cleaned,
+      byName.get("redirector_unwrap_disabled_untouched").input,
+      "unwrap disabled leaves redirector untouched");
+    assert.equal(byName.get("signed_url_bypassed").bypassed, true);
+    assert.equal(byName.get("oauth_exact_segment_bypassed").bypassed, true);
+    assert.equal(byName.get("authorized_dealers_path_not_bypassed").bypassed, false);
     // Critical regression literals must remain in the Rust test suite.
     for (const needle of [
       "th=1&psc=1",
@@ -109,5 +131,61 @@ describe("core fixture expectations", () => {
     const h = files["crates/zen-shield-core/src/heuristic.rs"];
     assert.match(h, /MIN_TRACKING_THRESHOLD\s*:\s*usize\s*=\s*2/);
     assert.match(h, /MAX_TRACKING_THRESHOLD\s*:\s*usize\s*=\s*5/);
+  });
+});
+
+describe("v1.0 core contract regressions", () => {
+  const engine = () => readText(path.join(REPO, "crates/zen-shield-core/src/engine.rs"));
+  const heuristic = () => readText(path.join(REPO, "crates/zen-shield-core/src/heuristic.rs"));
+  const lan = () => readText(path.join(REPO, "crates/zen-shield-core/src/lan_guard.rs"));
+
+  test("engine covers new request methods, snapshot validation, stats and wipe-adjacent contracts", () => {
+    const src = engine();
+    for (const required of [
+      "ClearLearned",
+      "ResetStats",
+      "ImportState",
+      "ExportState",
+      "invalid_snapshot",
+      "on_before_request_method_only_cleans_main_frame_get",
+      "unsafe_redirect_targets_are_cancelled",
+      "main_frame_block_allowlist_and_header_skip_cases",
+      "set_cookie_stripping_counts_cookieblocked_once_per_response",
+      "learned_trackers_excludes_allow_overrides_and_counts_active",
+      "cname_learning_uses_static_suffix_only_and_does_not_poison_victim",
+      "clear_learned_preserves_overrides_and_clears_etag_index",
+      "reset_stats_zeroes_counters_and_init_update_preserve_stats",
+      "ttl_prunes_getstate_export_and_lookup_cleans_expired_records",
+    ]) {
+      assert.ok(src.includes(required), `engine.rs missing v1.0 contract item: ${required}`);
+    }
+    assert.match(src, /method\.eq_ignore_ascii_case\("GET"\)/);
+    assert.match(src, /unsafe_redirect/);
+    assert.match(src, /RECORD_TTL_MS|TTL/);
+  });
+
+  test("heuristic TTL, bounded etag LRU and snapshot versioning are implemented", () => {
+    const src = heuristic();
+    for (const required of [
+      "RECORD_TTL_MS",
+      "MIN_TRACKING_THRESHOLD",
+      "MAX_TRACKING_THRESHOLD",
+      "MAX_ETAG_ENTRIES",
+      "MAX_TRACKER_DOMAINS",
+      "clear_learned",
+      "etag_index_is_bounded_lru_and_pruned_on_domain_removal",
+      "respects_and_clamps_tracking_threshold",
+      "expires_old_records_and_caps_snapshot_domains",
+    ]) {
+      assert.ok(src.includes(required), `heuristic.rs missing: ${required}`);
+    }
+    assert.match(src, /version\s*:\s*1|snapshot_version|version: u32/);
+  });
+
+  test("LAN guard implements NAT64, 6to4 and private-range regressions", () => {
+    const src = lan();
+    assert.ok(src.includes("detects_nat64_and_6to4_embedded_private_ipv4"));
+    assert.ok(src.includes("64:ff9b") || /64,\s*0xff9b/.test(src), "NAT64 prefix present");
+    assert.ok(src.includes("2002") || src.includes("6to4"), "6to4 handling present");
   });
 });

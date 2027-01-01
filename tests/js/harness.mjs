@@ -136,6 +136,7 @@ export class FakeClock {
 export function defaultCoreResponse(req, h) {
   const stats = () => {
     const base = {
+      requests_evaluated: 0,
       blocked_lan: 0,
       blocked_dns_rebind: 0,
       blocked_cname: 0,
@@ -143,6 +144,7 @@ export function defaultCoreResponse(req, h) {
       cookieblocked: 0,
       urls_cleaned: 0,
       params_stripped: 0,
+      redirects_unwrapped: 0,
       referers_trimmed: 0,
       learned_trackers: 0,
     };
@@ -163,6 +165,12 @@ export function defaultCoreResponse(req, h) {
     case "update_config":
     case "set_config":
       return { ok: true };
+    case "clear_learned":
+      return { ok: true, stats: stats() };
+    case "reset_stats":
+      return { ok: true, stats: stats() };
+    case "import_state":
+      return { ok: true, stats: stats() };
     case "on_before_request":
       return { ok: true, before_request: {} };
     case "on_before_send_headers":
@@ -1201,6 +1209,9 @@ export function createHarness(options = {}) {
     tabsReloadCalls: [],
     tabsUpdateCalls: [],
     tabsCreateCalls: [],
+    tabsExecuteScriptCalls: [],
+    tabsExecuteScriptHandler: options.tabsExecuteScriptHandler || null,
+    tabsExecuteScriptFailFor: options.tabsExecuteScriptFailFor || null,
     alarmsCreated: [],
     alarmsCleared: [],
     contextMenusCreated: [],
@@ -1447,7 +1458,7 @@ export function createHarness(options = {}) {
         const msg = b;
         harness.runtimeSendMessageCalls.push({ to: dest, msg: clone(msg) });
         harness.queriedTabs.push({ kind: "sendMessage", to: dest, msg: clone(msg) });
-        let target = harness.externalHandlers && harness.externalHandlers[dest];
+        const target = harness.externalHandlers && harness.externalHandlers[dest];
         if (!target) {
           return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
         }
@@ -1572,6 +1583,21 @@ export function createHarness(options = {}) {
     async remove(tabIds) {
       const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
       harness.tabs = harness.tabs.filter((t) => !ids.includes(t.id));
+    },
+    async executeScript(tabId, details) {
+      harness.tabsExecuteScriptCalls.push({ tabId, details: clone(details || {}) });
+      if (
+        harness.tabsExecuteScriptFailFor &&
+        (harness.tabsExecuteScriptFailFor === tabId ||
+          (Array.isArray(harness.tabsExecuteScriptFailFor) &&
+            harness.tabsExecuteScriptFailFor.includes(tabId)))
+      ) {
+        throw new Error("Cannot execute script on tab " + tabId);
+      }
+      if (typeof harness.tabsExecuteScriptHandler === "function") {
+        return harness.tabsExecuteScriptHandler(tabId, clone(details || {}), harness);
+      }
+      return [true];
     },
     async sendMessage() { return undefined; },
     async captureVisibleTab() { return "data:image/png;base64,"; },

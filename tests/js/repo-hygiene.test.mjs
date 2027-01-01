@@ -18,9 +18,21 @@ describe("repo hygiene: single-product repository", () => {
   });
 
   test("no removed browser-side / slim references remain in tracked sources and docs", () => {
-    const roots = ["Cargo.toml", "package.json", "README.md", "CONTRIBUTING.md", "SECURITY.md", "docs", "scripts", "tests"]
-      .filter((p) => fs.existsSync(path.join(REPO, p)));
-    const forbidden = /zen-slim|zen_slim|embed-zen-slim|package-slim|benchmark-zen|bloodshell|blood-browser|memory\.json/i;
+    const roots = [
+      "Cargo.toml",
+      "package.json",
+      "README.md",
+      "CONTRIBUTING.md",
+      "SECURITY.md",
+      "docs",
+      "scripts",
+      "tests",
+      "crates",
+      "extensions",
+    ].filter((p) => fs.existsSync(path.join(REPO, p)));
+    // The diagnostics engine identifier "blood-browser-wasm" is mandated by
+    // the v1.0 contract; other removed-product names remain forbidden.
+    const forbidden = /zen-slim|zen_slim|embed-zen-slim|package-slim|benchmark-zen|bloodshell|blood-browser(?!-wasm)|memory\.json/i;
     const files = [];
     const walk = (rel) => {
       const full = path.join(REPO, rel);
@@ -38,6 +50,9 @@ describe("repo hygiene: single-product repository", () => {
     roots.forEach(walk);
     const hits = files.filter((f) => forbidden.test(readText(path.join(REPO, f))));
     assert.deepEqual(hits, [], `removed-product references found in: ${hits.join(", ")}`);
+    // Scanned trees must actually include crates and extensions.
+    assert.ok(files.some((f) => f.startsWith("crates/")), "crates scanned");
+    assert.ok(files.some((f) => f.startsWith("extensions/")), "extensions scanned");
   });
 
   test("packaging script is executable, avoids --offline, and keeps required files", () => {
@@ -59,18 +74,31 @@ describe("repo hygiene: single-product repository", () => {
     assert.ok(!/zen-slim/.test(sizes));
   });
 
-  test("smoke test targets only the zen-shield addon id", () => {
+  test("smoke test targets only the zen-shield addon id and fails early exits", () => {
     const smoke = readText(path.join(REPO, "scripts/smoke-zen.py"));
     assert.match(smoke, /zen-shield@neonbrowser\.org/);
     assert.ok(!/zen-slim|SLIM/.test(smoke));
     assert.match(smoke, /package-shield\.sh/);
+    assert.match(smoke, /timed_out_early/, "early browser exit is tracked");
+    assert.match(smoke, /NOT FOUND in extensions\.json/, "missing expected addon fails");
+    assert.match(smoke, /not timed_out_early/, "early exit makes smoke FAIL");
   });
 
-  test("extension manifest is bounded and private: no spoofing/content scripts, no unnecessary permissions", () => {
+  test("extension manifest is v1.0.0, strict CSP, no data collection, bounded permissions", () => {
     const manifest = readJson(path.join(SHIELD_EXT, "manifest.json"));
     assert.equal(manifest.manifest_version, 2);
+    assert.equal(manifest.version, "1.0.0");
     assert.equal(manifest.browser_specific_settings.gecko.id, "zen-shield@neonbrowser.org");
-    assert.match(manifest.content_security_policy, /wasm-unsafe-eval/);
+    assert.ok(manifest.browser_specific_settings.gecko.strict_min_version);
+    assert.deepEqual(
+      manifest.browser_specific_settings.gecko.data_collection_permissions,
+      { required: ["none"] },
+      "AMO data collection permissions required:none"
+    );
+    const expectedCsp =
+      "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; " +
+      "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+    assert.equal(manifest.content_security_policy, expectedCsp, "strict CSP matches contract");
     assert.ok(!manifest.permissions.includes("notifications"));
     assert.ok(!manifest.permissions.includes("nativeMessaging"));
     assert.ok(!manifest.experiment_apis);
@@ -78,6 +106,9 @@ describe("repo hygiene: single-product repository", () => {
     for (const key of ["webRequest", "webRequestBlocking", "dns", "storage", "browsingData", "<all_urls>"]) {
       assert.ok(manifest.permissions.includes(key), `permission ${key}`);
     }
+    assert.ok(manifest.permissions.includes("tabs"), "tabs needed for query/onUpdated/executeScript");
+    assert.ok(manifest.permissions.includes("contextMenus"), "context menu copy clean URL kept");
+    assert.ok(manifest.permissions.includes("clipboardWrite"), "clipboard write kept for copy actions");
     assert.deepEqual(manifest.background.scripts, ["wasm_bridge.js", "background.js"]);
   });
 
@@ -94,9 +125,19 @@ describe("repo hygiene: single-product repository", () => {
     }
   });
 
-  test("package.json scripts and dev tooling are present", () => {
+  test("package.json scripts, version and dev tooling are present", () => {
     const pkg = readJson(path.join(REPO, "package.json"));
+    assert.equal(pkg.version, "1.0.0");
+    assert.match(pkg.description, /zen-shield/i);
     assert.match(pkg.scripts.lint, /eslint/);
+    assert.match(pkg.scripts.lint, /extensions/);
+    assert.match(pkg.scripts.lint, /tests\/js/);
+    assert.match(pkg.scripts.lint, /scripts\/\*\.mjs/);
+    assert.ok(
+      /web-ext lint/.test(pkg.scripts["lint:ext"] || "") ||
+        /web-ext lint/.test(pkg.scripts["lint:ext:shield"] || ""),
+      "lint:ext runs web-ext lint"
+    );
     assert.equal(pkg.scripts.test, "node --test tests/js/*.test.mjs");
     assert.ok(pkg.scripts.charts && pkg.scripts.visuals);
     assert.ok(pkg.devDependencies.eslint);
@@ -105,7 +146,7 @@ describe("repo hygiene: single-product repository", () => {
     assert.ok(!/zen-slim/.test(JSON.stringify(pkg)));
   });
 
-  test("CI runs full gate, builds wasm before JS tests, packages only shield XPI, smoke ESR", () => {
+  test("CI runs full gate, builds wasm before JS tests, packages only shield XPI, smoke + e2e ESR", () => {
     const wf = readText(path.join(REPO, ".github/workflows/ci.yml"));
     for (const needle of [
       "cargo fmt --all -- --check",
@@ -114,16 +155,25 @@ describe("repo hygiene: single-product repository", () => {
       "cargo build -p zen-shield-wasm",
       "npm ci",
       "npm run lint",
+      "npm run lint:ext",
       "npm test",
       "scripts/package-shield.sh",
       "scripts/check-sizes.sh",
+      "scripts/bench-latency.mjs --n 1000 --json",
+      "npm run charts",
+      "python3 -m py_compile scripts/*.py",
       "scripts/smoke-zen.py --browser firefox",
+      "scripts/e2e-zen.py --browser firefox",
+      "actions/upload-artifact@v4",
     ]) {
       assert.ok(wf.includes(needle), `CI contains: ${needle}`);
     }
     assert.ok(!/zen-slim|package-slim|package-ext/.test(wf), "CI has no browser-side refs");
     for (const m of wf.matchAll(/scripts\/([A-Za-z0-9_.-]+)/g)) {
       assert.ok(fs.existsSync(path.join(REPO, "scripts", m[1])), `CI references existing scripts/${m[1]}`);
+    }
+    for (const requiredScript of ["scripts/e2e-zen.py", "scripts/bench-latency.mjs", "scripts/smoke-zen.py"]) {
+      assert.ok(fs.existsSync(path.join(REPO, requiredScript)), `required script exists: ${requiredScript}`);
     }
   });
 
@@ -152,6 +202,10 @@ describe("repo hygiene: single-product repository", () => {
     const dataDir = path.join(REPO, "docs/benchmarks");
     const lat = readJson(path.join(dataDir, "latency.json"));
     assert.ok(Array.isArray(lat.cases) && lat.cases.length === 6);
+    assert.equal(lat.meta.n, 1000, "latency.json generated with --n 1000");
+    assert.ok(lat.meta.wasm_bytes > 0);
+    const cleanCase = lat.cases.find((c) => c.name === "on_before_request_clean_url");
+    assert.ok(cleanCase && cleanCase.p95_us > 0, "clean URL case present");
     assert.ok(!fs.existsSync(path.join(dataDir, "memory.json")), "no memory benchmark data remains");
     for (const asset of [
       "docs/assets/banner.svg",
@@ -190,5 +244,58 @@ describe("repo hygiene: single-product repository", () => {
     // unused var guard for os import in case future tests use tmp dirs
     assert.ok(os.tmpdir().length > 0);
     assert.ok(listFiles(path.join(REPO, "scripts")).length > 0);
+  });
+
+  test("e2e script is executable, stdlib/help/list works and covers contract cases", () => {
+    const e2ePath = path.join(REPO, "scripts/e2e-zen.py");
+    assert.ok(fs.existsSync(e2ePath), "scripts/e2e-zen.py exists");
+    assert.ok((fs.statSync(e2ePath).mode & 0o111) !== 0, "e2e-zen.py executable");
+    const src = readText(e2ePath);
+    for (const needle of [
+      "Marionette:SetContext",
+      "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS",
+      "WebExtensionPolicy.getByID",
+      "mozExtensionHostname",
+      "xpinstall.signatures.required",
+      "extensions.autoDisableScopes",
+      "--only",
+      "--keep",
+      "--browser",
+      "clearLearned",
+      "importSettings",
+      "exportSettings",
+      "resetStats",
+      "resetConfig",
+      "retry",
+    ]) {
+      assert.ok(src.includes(needle), `e2e-zen.py mentions ${needle}`);
+    }
+    assert.ok(!/(^|\n)\s*(import|from)\s+(requests|selenium|playwright|websocket|urllib\.request)\b/.test(src),
+      "e2e-zen.py uses Python stdlib only (no third-party/HTTP-client shortcut)");
+    const list = run("python3", ["scripts/e2e-zen.py", "--list"]);
+    assert.equal(list.status, 0, `e2e --list failed: ${list.stderr}`);
+    for (const testName of [
+      "url-cleaning",
+      "headers-gpc-referer-allowlist",
+      "tracker-learning-toggles",
+      "site-wipe-cache",
+      "wasm-failure-failopen",
+      "backup-import-reset",
+      "toggle-matrix",
+    ]) {
+      assert.ok(list.stdout.includes(testName), `e2e test listed: ${testName}`);
+    }
+    const help = run("python3", ["scripts/e2e-zen.py", "--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /--browser/);
+    assert.match(help.stdout, /--only/);
+  });
+
+  test("bench script clean-URL case uses main-frame GET and verifies redirect_url", () => {
+    const bench = readText(path.join(REPO, "scripts/bench-latency.mjs"));
+    assert.match(bench, /is_main_frame:\s*true/);
+    assert.match(bench, /method:\s*"GET"/);
+    assert.match(bench, /redirect_url/);
+    assert.match(bench, /did not produce a redirect_url/);
   });
 });

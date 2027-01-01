@@ -250,6 +250,11 @@ def main(argv: list[str] | None = None) -> int:
             f"browser exit: {proc.returncode} "
             f"({'exited before wait elapsed' if timed_out_early else f'terminated after {args.wait:.0f}s'})"
         )
+        if timed_out_early:
+            print(
+                f"[FAIL] browser exited before the {args.wait:.0f}s wait elapsed "
+                f"(exit code {proc.returncode}); treating as timed_out_early"
+            )
 
         # 1. extensions.json check
         extensions_json = profile / "extensions.json"
@@ -306,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"[PASS] no extension-related JS errors in browser log ({len(log_lines)} lines)"
             )
 
-        if addons_ok and not ext_errors:
+        if addons_ok and not ext_errors and not timed_out_early:
             print("RESULT: PASS")
             return 0
         print("RESULT: FAIL")

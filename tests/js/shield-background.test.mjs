@@ -7,6 +7,7 @@ import {
   loadShieldBackground,
   defaultCoreResponse,
   FakeClock,
+  clone,
 } from "./harness.mjs";
 
 const ACTIVE_HTTP_TAB = { id: 1, windowId: 1, active: true, url: "https://news.test/article", title: "News" };
@@ -505,11 +506,45 @@ describe("zen-shield background: config, state and envelopes", () => {
       urlsCleaned: 6,
       learnedTrackers: 7,
     });
+    assert.equal(typeof d.revision, "number", "revision is numeric");
+    assert.ok(d.diagnostics && typeof d.diagnostics === "object", "diagnostics object present");
+    assert.equal(d.diagnostics.engine, "blood-browser-wasm");
+    assert.equal(d.diagnostics.wasmReady, true);
+    assert.equal(d.diagnostics.schema, 3);
+    assert.equal(d.diagnostics.statsSince, "session");
+    assert.equal(d.diagnostics.lastError, null);
     assert.ok(Array.isArray(d.domains));
     const trk = d.domains.find((x) => x.domain === "trk.test");
     assert.ok(trk, "domain listed");
-    assert.equal(trk.state, "block");
+    assert.equal(trk.state, "auto", "learned-only domain has no user override -> state auto");
+    assert.equal(trk.effectiveState, "block", "effectiveState reflects learned block");
     assert.equal(trk.seenSites, 3);
+    assert.equal(typeof trk.signals, "object");
+    for (const key of [
+      "cookie_entropy",
+      "set_cookie_entropy",
+      "etag_reid",
+      "query_id_entropy",
+      "cname_cloaked",
+    ]) {
+      assert.equal(trk.signals[key], false, `signal ${key} default false`);
+    }
+    // Domain with user override reports user state and effective state.
+    const h2 = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      coreDomains: [
+        { domain: "ov.test", user_override: "cookieblock", effective_state: "cookieblock", learned_state: "allow", seen_sites: 1, signals: {} },
+        { domain: "learn.test", user_override: null, effective_state: "allow", learned_state: "allow", seen_sites: 0, signals: {} },
+      ],
+    });
+    await h2.flush();
+    const d2 = (await h2.sendMessage({ type: "getState" })).data;
+    const ov = d2.domains.find((x) => x.domain === "ov.test");
+    assert.ok(ov, "override domain listed");
+    assert.equal(ov.state, "cookieblock");
+    assert.equal(ov.effectiveState, "cookieblock");
+    assert.equal(d2.domains.some((x) => x.domain === "learn.test"), false,
+      "empty allow-only domain is omitted");
   });
 
   test("getState reports Internal page for non-http active tab", async () => {
@@ -1153,7 +1188,7 @@ describe("zen-shield background: DNS guard", () => {
     assert.equal(h.clock.pending().length, 0);
   });
 
-  test("DNS errors fail open and are negative-cached for 60s", async () => {
+  test("DNS errors fail open and are NOT negative-cached", async () => {
     const clock = new FakeClock();
     const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], clock });
     await h.flush();
@@ -1166,11 +1201,41 @@ describe("zen-shield background: DNS guard", () => {
     assert.ok(!res || res.cancel !== true, "DNS error fails open");
     assert.equal(calls, 1);
     await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "r2" }));
-    assert.equal(calls, 1, "negative cache suppresses immediate re-resolve");
-    clock.tick(61000);
+    assert.equal(calls, 2, "rejected DNS must not be negative-cached; next request retries");
+    assert.equal(clock.pending().length, 0, "no leaked timers after DNS errors");
+  });
+
+  test("hung DNS inflight is evicted after timeout and later requests retry", async () => {
+    const clock = new FakeClock();
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], clock });
     await h.flush();
-    await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "r3" }));
-    assert.equal(calls, 2, "negative cache expires after 60s");
+    let calls = 0;
+    let resolveFirst = null;
+    h.dnsHandler = (host) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = () => resolve({ addresses: ["93.184.216.34"], canonicalName: "" });
+        });
+      }
+      return Promise.resolve({ addresses: ["93.184.216.34"], canonicalName: "" });
+    };
+    const p1 = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "hung1" }));
+    await h.flush();
+    clock.tick(60); // dns_timeout_ms default 25
+    await h.flush();
+    const r1 = await p1;
+    assert.ok(!r1 || r1.cancel !== true, "timed out DNS fails open");
+    assert.equal(calls, 1);
+    assert.equal(clock.pending().length, 0, "timeout timer cleared");
+
+    const r2 = await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "hung2" }));
+    assert.ok(!r2 || r2.cancel !== true);
+    assert.equal(calls, 2, "second request retries after hung inflight eviction");
+    // Late resolution of abandoned lookup must not cache stale/negative data.
+    if (resolveFirst) resolveFirst();
+    await h.flush();
+    assert.equal(clock.pending().length, 0);
   });
 
   test("distinct hosts are resolved independently (single-flight is per-host)", async () => {
@@ -1581,7 +1646,7 @@ describe("zen-shield background: removed features and no polling", () => {
     assert.equal(sawIsMainFrame, false, "subresource sends is_main_frame=false");
   });
 
-  test("handleSiteAction pause/resume rolls back WASM config on storage failure and checks update_config ok", async () => {
+  test("handleSiteAction pause/resume persists before core and rolls back on storage/WASM failure", async () => {
     const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
     await h.flush();
     const wasmConfigs = [];
@@ -1594,7 +1659,7 @@ describe("zen-shield background: removed features and no polling", () => {
       },
     });
 
-    // Fail storage.local.set during pause -> WASM must roll back to empty allowlist.
+    // Storage failure during pause: persist-first means core is not mutated and config unchanged.
     const origSet = h.browser.storage.local.set;
     h.browser.storage.local.set = async () => {
       throw new Error("storage quota");
@@ -1606,10 +1671,10 @@ describe("zen-shield background: removed features and no polling", () => {
     });
     assert.equal(pauseFail.ok, false);
     assert.equal(pauseFail.error.code, "config_failed");
-    assert.ok(wasmConfigs.length >= 2, "update_config called for apply and rollback");
-    assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, []);
+    assert.equal(wasmConfigs.length, 0, "core not updated before storage succeeds");
+    assert.deepEqual((await h.sendMessage({ type: "getState" })).data.config.allowlist_hosts, []);
 
-    // Restore storage, pause succeeds, then fail storage during resume -> rolls back to ["site.test"].
+    // Restore storage, pause succeeds.
     h.browser.storage.local.set = origSet;
     const pauseOk = await h.sendMessage({
       type: "site",
@@ -1618,7 +1683,9 @@ describe("zen-shield background: removed features and no polling", () => {
     });
     assert.equal(pauseOk.ok, true);
     assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, ["site.test"]);
+    assert.equal(typeof pauseOk.data.revision, "number", "pause returns revision");
 
+    // Storage failure during resume: core unchanged, config stays paused.
     h.browser.storage.local.set = async () => {
       throw new Error("storage quota");
     };
@@ -1630,8 +1697,9 @@ describe("zen-shield background: removed features and no polling", () => {
     assert.equal(resumeFail.ok, false);
     assert.equal(resumeFail.error.code, "config_failed");
     assert.deepEqual(wasmConfigs[wasmConfigs.length - 1].allowlist_hosts, ["site.test"]);
+    assert.deepEqual((await h.sendMessage({ type: "getState" })).data.config.allowlist_hosts, ["site.test"]);
 
-    // Restore storage, fail WASM update_config -> saveConfig throws and returns config_failed.
+    // Restore storage, fail WASM update_config -> storage rolled back to previous config, config unchanged.
     h.browser.storage.local.set = origSet;
     failUpdateConfig = true;
     const wasmFail = await h.sendMessage({
@@ -1641,5 +1709,758 @@ describe("zen-shield background: removed features and no polling", () => {
     });
     assert.equal(wasmFail.ok, false);
     assert.equal(wasmFail.error.code, "config_failed");
+    assert.deepEqual((await h.sendMessage({ type: "getState" })).data.config.allowlist_hosts, ["site.test"]);
+    assert.deepEqual(h.storageStore.config.allowlist_hosts, ["site.test"]);
+  });
+});
+
+describe("zen-shield background: v1.0 revision queue, backup, learned state", () => {
+  test("revision increments on config mutations and stale baseRevision is rejected", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    assert.equal(typeof r0, "number");
+    const up = await h.sendMessage({
+      type: "updateConfig",
+      patch: { gpc_enabled: false },
+      baseRevision: r0,
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.data.revision, r0 + 1);
+    assert.equal(up.data.config.gpc_enabled, false);
+    assert.equal(typeof up.data.stats, "object");
+
+    const stale = await h.sendMessage({
+      type: "updateConfig",
+      patch: { gpc_enabled: true },
+      baseRevision: r0,
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error.code, "stale_revision");
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.config.gpc_enabled, false, "stale patch must not apply");
+    assert.equal(st.revision, r0 + 1);
+
+    const badRev = await h.sendMessage({
+      type: "updateConfig",
+      patch: { gpc_enabled: true },
+      baseRevision: "1",
+    });
+    assert.equal(badRev.ok, false);
+    assert.equal(badRev.error.code, "stale_revision");
+
+    // No-op update keeps revision stable.
+    const noop = await h.sendMessage({
+      type: "updateConfig",
+      patch: { gpc_enabled: false },
+      baseRevision: r0 + 1,
+    });
+    assert.equal(noop.ok, true);
+    assert.equal(noop.data.revision, r0 + 1);
+  });
+
+  test("mutations serialize through one queue: concurrent same baseRevision yields one stale", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    const [a, b] = await Promise.all([
+      h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: false }, baseRevision: r0 }),
+      h.sendMessage({ type: "updateConfig", patch: { referer_trim_enabled: false }, baseRevision: r0 }),
+    ]);
+    const results = [a, b];
+    const ok = results.filter((x) => x.ok === true);
+    const stale = results.filter((x) => x.ok === false && x.error.code === "stale_revision");
+    assert.equal(ok.length, 1, "exactly one concurrent mutation with same baseRevision commits");
+    assert.equal(stale.length, 1, "the other is rejected stale_revision");
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.revision, r0 + 1);
+    assert.equal(st.config.gpc_enabled, false);
+    assert.equal(st.config.referer_trim_enabled, true, "stale mutation did not leak");
+  });
+
+  test("storage is written before core update_config; rollback preserves revision", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const order = [];
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async (obj) => {
+      order.push("storage:" + Object.keys(obj).join(","));
+      return origSet(obj);
+    };
+    withCore(h, {
+      update_config: (req) => {
+        order.push("core");
+        return { ok: true };
+      },
+    });
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    const res = await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: false } });
+    assert.equal(res.ok, true);
+    const storageIdx = order.findIndex((x) => x.startsWith("storage:"));
+    const coreIdx = order.indexOf("core");
+    assert.ok(storageIdx >= 0 && coreIdx >= 0 && storageIdx < coreIdx, `storage must precede core: ${order}`);
+    assert.equal(res.data.revision, r0 + 1);
+
+    // Storage failure: config_failed, revision unchanged, core never updated.
+    h.browser.storage.local.set = async () => {
+      throw new Error("quota");
+    };
+    const coreBefore = h.wasm.calls.filter((c) => c.cmd === "update_config").length;
+    const fail = await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: true } });
+    assert.equal(fail.ok, false);
+    assert.equal(fail.error.code, "config_failed");
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "update_config").length, coreBefore);
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.revision, r0 + 1);
+    assert.equal(st.config.gpc_enabled, false);
+
+    // WASM failure after storage: rollback storage + core, revision unchanged.
+    h.browser.storage.local.set = origSet;
+    let rejectNext = true;
+    withCore(h, {
+      update_config: (req) => {
+        if (rejectNext) {
+          rejectNext = false;
+          return { ok: false, error: "wasm_reject" };
+        }
+        return { ok: true };
+      },
+    });
+    const wasmFail = await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: true } });
+    assert.equal(wasmFail.ok, false);
+    assert.equal(wasmFail.error.code, "config_failed");
+    const st2 = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st2.revision, r0 + 1);
+    assert.equal(st2.config.gpc_enabled, false);
+    assert.equal(h.storageStore.config.gpc_enabled, false, "storage rolled back to previous config");
+    assert.ok(h.storageSetCalls.some((c) => c.obj && c.obj.config && c.obj.config.gpc_enabled === false));
+  });
+
+  test("resetConfig supports only scope settings; stale baseRevision rejected; lists reset", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], coreStats: { blocked_trackers: 4, learned_trackers: 2 } });
+    await h.flush();
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    const badScope = await h.sendMessage({ type: "resetConfig", scope: "all" });
+    assert.equal(badScope.ok, false);
+    assert.equal(badScope.error.code, "invalid_config");
+    const stale = await h.sendMessage({ type: "resetConfig", scope: "settings", baseRevision: r0 - 1 });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error.code, "stale_revision");
+    await h.sendMessage({ type: "updateConfig", patch: { allowlist_hosts: ["a.test"], burn_on_close_hosts: ["b.test"], gpc_enabled: false } });
+    const revBefore = (await h.sendMessage({ type: "getState" })).data.revision;
+    const reset = await h.sendMessage({ type: "resetConfig", scope: "settings", baseRevision: revBefore });
+    assert.equal(reset.ok, true);
+    assert.equal(reset.data.revision, revBefore + 1);
+    assert.equal(reset.data.config.gpc_enabled, true);
+    assert.deepEqual(reset.data.config.allowlist_hosts, []);
+    assert.deepEqual(reset.data.config.burn_on_close_hosts, []);
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.stats.blocked, 4, "resetConfig keeps stats");
+    assert.equal(st.stats.learnedTrackers, 2, "resetConfig keeps learner count");
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "clear_learned" || c.cmd === "reset_stats").length, 0,
+      "resetConfig must not clear learned/learned stats");
+  });
+
+  test("clearLearned calls core then persists override-preserving snapshot and bumps revision", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: {
+        heuristicSnapshot: {
+          domains: {
+            "learned.test": {
+              first_parties: ["a.test", "b.test"],
+              signals: { cookie_entropy: true },
+              learned_state: "cookieblock",
+              user_override: null,
+              last_seen_ms: 123,
+            },
+            "manual.test": {
+              first_parties: [],
+              signals: {},
+              learned_state: "allow",
+              user_override: "block",
+              last_seen_ms: 456,
+            },
+          },
+        },
+      },
+    });
+    await h.flush();
+    const calls = [];
+    const snapshot = {
+      domains: {
+        "manual.test": {
+          first_parties: [],
+          signals: {},
+          learned_state: "allow",
+          user_override: "block",
+          last_seen_ms: 999,
+        },
+      },
+    };
+    const statsAfter = {
+      requests_evaluated: 0,
+      blocked_lan: 0,
+      blocked_dns_rebind: 0,
+      blocked_cname: 0,
+      blocked_trackers: 0,
+      cookieblocked: 0,
+      urls_cleaned: 0,
+      params_stripped: 0,
+      redirects_unwrapped: 0,
+      referers_trimmed: 0,
+      learned_trackers: 0,
+    };
+    withCore(h, {
+      clear_learned: (req) => {
+        calls.push(req.cmd);
+        return { ok: true, stats: statsAfter };
+      },
+      export_state: (req) => {
+        calls.push(req.cmd);
+        return { ok: true, snapshot, stats: statsAfter };
+      },
+      get_state: () => ({ ok: true, stats: statsAfter, domain_statuses: [] }),
+    });
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    const res = await h.sendMessage({ type: "clearLearned" });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls, ["clear_learned", "export_state"], "clear_learned then export_state");
+    assert.equal(res.data.revision, r0 + 1);
+    assert.equal(typeof res.data.stats, "object");
+    assert.ok(h.storageStore.heuristicSnapshot, "snapshot persisted");
+    assert.ok(h.storageStore.heuristicSnapshot.domains["manual.test"], "manual override kept in snapshot");
+    assert.equal(h.storageStore.heuristicSnapshot.domains["learned.test"], undefined, "learned record cleared");
+    assert.equal(h.storageStore.revision, r0 + 1);
+    // Config + stats untouched by clearLearned.
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "reset_stats").length, 0);
+    assert.ok(h.storageSetCalls.some((c) => c.obj && "heuristicSnapshot" in c.obj));
+
+    // clearLearned not_ready when WASM unavailable.
+    const hOff = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      coreHandler: (req) => (req.cmd === "init" ? { ok: false, error: "boom" } : defaultCoreResponse(req, hOff)),
+    });
+    await hOff.flush();
+    const offRes = await hOff.sendMessage({ type: "clearLearned" });
+    assert.equal(offRes.ok, false);
+    assert.equal(offRes.error.code, "not_ready");
+  });
+
+  test("resetStats calls core reset_stats only and returns zeroed stats + revision", async () => {
+    let resetCalls = 0;
+    const zero = {
+      requests_evaluated: 0,
+      blocked_lan: 0,
+      blocked_dns_rebind: 0,
+      blocked_cname: 0,
+      blocked_trackers: 0,
+      cookieblocked: 0,
+      urls_cleaned: 0,
+      params_stripped: 0,
+      redirects_unwrapped: 0,
+      referers_trimmed: 0,
+      learned_trackers: 0,
+    };
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      coreStats: { blocked_lan: 3, cookieblocked: 2, urls_cleaned: 1 },
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "reset_stats") {
+          resetCalls++;
+          return { ok: true, stats: zero };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
+    const res = await h.sendMessage({ type: "resetStats" });
+    assert.equal(res.ok, true);
+    assert.equal(resetCalls, 1);
+    assert.deepEqual(res.data.stats, { blocked: 0, cookieblocked: 0, urlsCleaned: 0, learnedTrackers: 0 });
+    assert.equal(res.data.revision, r0, "resetStats does not bump config revision");
+    // init/retry/updateConfig must never call reset_stats.
+    await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: false } });
+    await h.sendMessage({ type: "retry" });
+    assert.equal(resetCalls, 1, "no unintended reset_stats calls");
+  });
+
+  test("exportSettings/importSettings validate strictly and commit atomically", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    await h.sendMessage({
+      type: "updateConfig",
+      patch: {
+        gpc_enabled: false,
+        tracking_threshold: 4,
+        dns_timeout_ms: 40,
+        allowlist_hosts: ["paused.example"],
+        burn_on_close_hosts: ["burn.example"],
+      },
+    });
+    const exp = await h.sendMessage({ type: "exportSettings" });
+    assert.equal(exp.ok, true);
+    const backup = exp.data.backup;
+    assert.equal(backup.schema, 1);
+    assert.equal(backup.config.gpc_enabled, false);
+    assert.equal(backup.config.tracking_threshold, 4);
+    assert.deepEqual(backup.config.allowlist_hosts, ["paused.example"]);
+    assert.equal(typeof backup.exportedAt, "string");
+    assert.equal(typeof exp.data.json, "string");
+    assert.deepEqual(JSON.parse(exp.data.json), backup);
+    assert.ok(!("domains" in backup) && !("heuristicSnapshot" in backup), "config-only backup");
+
+    // Mutate then import valid JSON.
+    await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: true, tracking_threshold: 3, allowlist_hosts: [], burn_on_close_hosts: [] } });
+    const revBefore = (await h.sendMessage({ type: "getState" })).data.revision;
+    const okImport = await h.sendMessage({ type: "importSettings", json: exp.data.json });
+    assert.equal(okImport.ok, true);
+    assert.equal(okImport.data.config.gpc_enabled, false);
+    assert.equal(okImport.data.config.tracking_threshold, 4);
+    assert.deepEqual(okImport.data.config.allowlist_hosts, ["paused.example"]);
+    assert.equal(okImport.data.revision, revBefore + 1);
+    assert.deepEqual(h.storageStore.config, okImport.data.config);
+
+    // Import via backup object.
+    const okImport2 = await h.sendMessage({ type: "importSettings", backup });
+    assert.equal(okImport2.ok, true);
+    assert.equal(okImport2.data.config.dns_timeout_ms, 40);
+
+    // Invalid imports are atomic: no config/revision/storage/core changes.
+    const stBefore = (await h.sendMessage({ type: "getState" })).data;
+    const configBefore = JSON.stringify(stBefore.config);
+    const revNow = stBefore.revision;
+    const coreBefore = h.wasm.calls.filter((c) => c.cmd === "update_config").length;
+    const storageBefore = h.storageSetCalls.length;
+    const goodConfig = backup.config;
+    const invalid = [
+      "not json",
+      JSON.stringify({ schema: 2, config: goodConfig }),
+      JSON.stringify({ schema: 1, config: "bad" }),
+      JSON.stringify({ schema: 1, config: goodConfig, extra: true }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, unknown_key: 1 } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, enabled: "yes" } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, tracking_threshold: 99 } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, tracking_threshold: 3.5 } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, dns_timeout_ms: 1 } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, allowlist_hosts: "x.test" } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, allowlist_hosts: ["bad host"] } }),
+      JSON.stringify({ schema: 1, config: { ...goodConfig, allowlist_hosts: [123] } }),
+      JSON.stringify({ schema: 1, config: goodConfig, exportedAt: {} }),
+    ];
+    for (const raw of invalid) {
+      const r = await h.sendMessage({ type: "importSettings", json: raw });
+      assert.equal(r.ok, false, `invalid import accepted: ${raw}`);
+      assert.equal(r.error.code, "invalid_backup");
+    }
+    const stAfter = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(JSON.stringify(stAfter.config), configBefore, "invalid import changed config");
+    assert.equal(stAfter.revision, revNow, "invalid import bumped revision");
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "update_config").length, coreBefore);
+    assert.equal(h.storageSetCalls.length, storageBefore);
+
+    // Storage failure during valid import -> config_failed, unchanged.
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async () => {
+      throw new Error("quota");
+    };
+    const failImport = await h.sendMessage({
+      type: "importSettings",
+      json: JSON.stringify({ schema: 1, config: { ...goodConfig, gpc_enabled: true } }),
+    });
+    assert.equal(failImport.ok, false);
+    assert.equal(failImport.error.code, "config_failed");
+    h.browser.storage.local.set = origSet;
+    const stFinal = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(JSON.stringify(stFinal.config), configBefore);
+    assert.equal(stFinal.revision, revNow);
+  });
+
+  test("invalid_snapshot from core clears stored snapshot and retries once without snapshot", async () => {
+    const snapshot = {
+      domains: {
+        "bad.test": {
+          first_parties: ["a.test"],
+          signals: {},
+          learned_state: "cookieblock",
+          user_override: null,
+          last_seen_ms: 123,
+        },
+      },
+    };
+    const initCalls = [];
+    const handler = (req, idx, harness) => {
+      if (req.cmd === "init") {
+        initCalls.push(clone(req));
+        if (req.snapshot) return { ok: false, error: "invalid_snapshot" };
+        return { ok: true, stats: {} };
+      }
+      return defaultCoreResponse(req, harness);
+    };
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { heuristicSnapshot: snapshot },
+      coreHandler: handler,
+    });
+    await h.flush();
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.ready, true, "recovers by retrying without snapshot");
+    assert.equal(st.error, null);
+    assert.equal(initCalls.length, 2, "init attempted twice");
+    assert.ok(initCalls[0].snapshot, "first init carried snapshot");
+    assert.equal(initCalls[1].snapshot, null, "retry omits snapshot");
+    assert.equal(h.storageStore.heuristicSnapshot, undefined, "stored snapshot cleared");
+    assert.ok(h.storageRemoveCalls.some((ks) => ks.includes("heuristicSnapshot")));
+  });
+
+  test("malformed or oversized stored snapshots are rejected before init", async () => {
+    const oversized = { domains: {} };
+    for (let i = 0; i < 501; i++) {
+      oversized.domains[`t${i}.test`] = {
+        first_parties: [],
+        signals: {},
+        learned_state: "allow",
+        user_override: null,
+        last_seen_ms: 1,
+      };
+    }
+    for (const badSnapshot of [
+      { domains: "not-object" },
+      { domains: { "bad host": { first_parties: [], signals: {}, learned_state: "allow", user_override: null, last_seen_ms: 1 } } },
+      { domains: { "ok.test": { first_parties: "nope" } } },
+      { domains: { "ok.test": { learned_state: "weird" } } },
+      { domains: { "ok.test": { user_override: "weird" } } },
+      oversized,
+    ]) {
+      const initCalls = [];
+      const handler = (req, idx, harness) => {
+        if (req.cmd === "init") {
+          initCalls.push(clone(req));
+          return { ok: true, stats: {} };
+        }
+        return defaultCoreResponse(req, harness);
+      };
+      const h = await loadShieldBackground({
+        tabs: [ACTIVE_HTTP_TAB],
+        initialStorage: { heuristicSnapshot: badSnapshot },
+        coreHandler: handler,
+      });
+      await h.flush();
+      const st = (await h.sendMessage({ type: "getState" })).data;
+      assert.equal(st.ready, true, "still ready after dropping bad snapshot");
+      assert.equal(initCalls.length, 1);
+      assert.equal(initCalls[0].snapshot, null, "bad snapshot not passed to core init");
+      assert.equal(h.storageStore.heuristicSnapshot, undefined);
+    }
+  });
+
+  test("late resolution after init timeout cannot mark ready; retry recovers", async () => {
+    const clock = new FakeClock();
+    let releaseFetch = null;
+    let fetchCount = 0;
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      clock,
+      coreHandler: (req, idx, harness) => (req.cmd === "init" ? { ok: true } : defaultCoreResponse(req, harness)),
+      wasmControl: {
+        fetchHook: () => {
+          fetchCount++;
+          if (fetchCount === 1) {
+            return {
+              ok: true,
+              status: 200,
+              arrayBuffer: () =>
+                new Promise((resolve) => {
+                  releaseFetch = () => resolve(new ArrayBuffer(8));
+                }),
+            };
+          }
+          return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) };
+        },
+      },
+    });
+    await h.flush();
+    clock.tick(2100);
+    await h.flush();
+    let st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.ready, false);
+    assert.equal(st.error, "init_timeout");
+    releaseFetch();
+    await h.flush();
+    await h.flush();
+    st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.ready, false, "late timed-out init must not become ready");
+    const retry = await h.sendMessage({ type: "retry" });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.data.ready, true);
+  });
+});
+
+describe("zen-shield background: v1.0 pipeline and wipe additions", () => {
+  test("request method is forwarded (POST preserved, missing defaults GET)", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    withCore(h, {
+      on_before_request: () => ({ ok: true, before_request: {} }),
+    });
+    await h.fireWebRequest("onBeforeRequest", {
+      requestId: "post1",
+      url: "https://news.test/form?utm_source=x",
+      originUrl: "https://news.test/",
+      type: "main_frame",
+      tabId: 1,
+      method: "POST",
+    });
+    let call = h.wasm.calls.filter((c) => c.cmd === "on_before_request").at(-1);
+    assert.equal(call.method, "POST", "POST method forwarded");
+    assert.equal(call.is_main_frame, true);
+    await h.fireWebRequest("onBeforeRequest", subresource({ requestId: "get1", method: undefined }));
+    call = h.wasm.calls.filter((c) => c.cmd === "on_before_request").at(-1);
+    assert.equal(call.method, "GET", "missing method defaults to GET");
+  });
+
+  test("main_frame flag forwarded to header handlers including headers received", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const seen = {};
+    withCore(h, {
+      on_before_send_headers: (req) => {
+        seen.send = req;
+        return { ok: true, header_decision: {} };
+      },
+      on_headers_received: (req) => {
+        seen.recv = req;
+        return { ok: true, header_decision: {} };
+      },
+    });
+    await h.fireWebRequest("onBeforeSendHeaders", {
+      requestId: "hm1",
+      url: "https://allowed.test/page",
+      originUrl: "",
+      type: "main_frame",
+      tabId: 7,
+      requestHeaders: [{ name: "Accept", value: "*/*" }],
+    });
+    assert.ok(seen.send, "on_before_send_headers called for main frame");
+    assert.equal(seen.send.is_main_frame, true);
+    assert.equal(initiatorOf(seen.send), "");
+    await h.fireWebRequest("onHeadersReceived", {
+      requestId: "hr2",
+      url: "https://allowed.test/page",
+      originUrl: "",
+      type: "main_frame",
+      tabId: 7,
+      responseHeaders: [{ name: "Set-Cookie", value: "a=b; Path=/" }],
+    });
+    assert.ok(seen.recv, "on_headers_received called for main frame");
+    assert.equal(seen.recv.is_main_frame, true);
+    assert.equal(initiatorOf(seen.recv), "");
+  });
+
+  test("restored startup tab URL fills initiator fallback for subresources", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    await h.fireWebRequest("onBeforeRequest", {
+      requestId: "restored-1",
+      url: "https://cdn.tracker.test/x.js",
+      type: "script",
+      tabId: 1,
+      method: "GET",
+    });
+    const call = h.wasm.calls.filter((c) => c.cmd === "on_before_request").at(-1);
+    assert.equal(initiatorOf(call), "https://news.test/article");
+  });
+
+  test("site wipe expands suffix-matched open tabs, clears via executeScript, never touches other hosts", async () => {
+    const tabs = [
+      ACTIVE_HTTP_TAB,
+      { id: 2, windowId: 1, active: false, url: "http://example.com/a" },
+      { id: 3, windowId: 1, active: false, url: "http://sub.example.com/b" },
+      { id: 4, windowId: 1, active: false, url: "http://notexample.com/c" },
+      { id: 5, windowId: 1, active: false, url: "about:blank" },
+    ];
+    const h = await loadShieldBackground({ tabs });
+    await h.flush();
+    const res = await h.sendMessage({ type: "site", action: "wipe", host: "example.com" });
+    assert.equal(res.ok, true, `wipe failed: ${JSON.stringify(res)}`);
+    assert.equal(res.data.ok, true);
+    assert.equal(res.data.hosts, 2, "host + matching subdomain host");
+    assert.equal(h.browsingDataCalls.length, 1);
+    const hostnames = h.browsingDataCalls[0].options.hostnames;
+    assert.ok(hostnames.includes("example.com") && hostnames.includes("sub.example.com"));
+    assert.ok(!hostnames.includes("notexample.com"), "suffix lookalike host must not be wiped");
+    assert.deepEqual(h.browsingDataCalls[0].types, {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    });
+    const executedTabs = h.tabsExecuteScriptCalls.map((c) => c.tabId).sort();
+    assert.deepEqual(executedTabs, [2, 3], "executeScript only on matching http tabs");
+    for (const call of h.tabsExecuteScriptCalls) {
+      assert.match(call.details.code, /localStorage\.clear/);
+      assert.match(call.details.code, /sessionStorage\.clear/);
+      assert.match(call.details.code, /caches/);
+      assert.match(call.details.code, /indexedDB/);
+      assert.match(call.details.code, /deleteDatabase/);
+    }
+    assert.equal(res.data.results.length, 2);
+    assert.ok(res.data.results.every((r) => r.ok === true));
+  });
+
+  test("site wipe ignores executeScript failures but fails when browsingData rejects", async () => {
+    const tabs = [
+      ACTIVE_HTTP_TAB,
+      { id: 2, windowId: 1, active: false, url: "http://example.com/a" },
+      { id: 3, windowId: 1, active: false, url: "http://sub.example.com/b" },
+    ];
+    const h = await loadShieldBackground({ tabs, tabsExecuteScriptFailFor: [2] });
+    await h.flush();
+    const ok = await h.sendMessage({ type: "site", action: "wipe", host: "example.com" });
+    assert.equal(ok.ok, true, "browsingData resolved so wipe reports ok");
+    assert.equal(h.tabsExecuteScriptCalls.length, 2, "attempted both tabs");
+    const failed = ok.data.results.find((r) => r.tabId === 2);
+    const passed = ok.data.results.find((r) => r.tabId === 3);
+    assert.equal(failed.ok, false);
+    assert.equal(passed.ok, true);
+
+    const h2 = await loadShieldBackground({
+      tabs,
+      browsingDataHandler: async () => {
+        throw new Error("browsingData failed");
+      },
+    });
+    await h2.flush();
+    const err = await h2.sendMessage({ type: "site", action: "wipe", host: "example.com" });
+    assert.equal(err.ok, false);
+    assert.equal(err.error.code, "wipe_failed");
+    assert.equal(h2.tabsExecuteScriptCalls.length, 2, "still best-effort executes cleanup");
+  });
+
+  test("burn-on-close suffix matching keeps parent/sibling tab until last matching closes", async () => {
+    const h = await loadShieldBackground({
+      tabs: [
+        ACTIVE_HTTP_TAB,
+        { id: 2, windowId: 1, active: false, url: "http://sub.example.com/a" },
+        { id: 3, windowId: 1, active: false, url: "https://example.com/" },
+        { id: 4, windowId: 1, active: false, url: "https://other.test/" },
+      ],
+      initialStorage: { config: { burn_on_close_hosts: ["example.com"] } },
+    });
+    await h.flush();
+    // Closing sub.example.com while parent example.com is still open must not wipe.
+    await h.fireTabRemoved(2);
+    await h.flush(6);
+    assert.equal(h.browsingDataCalls.length, 0, "not wiped while parent example.com tab remains");
+    // Closing unrelated other.test does nothing.
+    await h.fireTabRemoved(4);
+    await h.flush(6);
+    assert.equal(h.browsingDataCalls.length, 0, "unrelated host close does not wipe");
+    // Closing the last matching tab (example.com) wipes.
+    await h.fireTabRemoved(3);
+    await h.flush(8);
+    assert.equal(h.browsingDataCalls.length, 1, "last matching tab close wipes");
+    const hosts = h.browsingDataCalls[0].options.hostnames;
+    assert.ok(hosts.includes("example.com"), `entry host wipes: ${hosts}`);
+    assert.deepEqual(h.browsingDataCalls[0].types, {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    });
+  });
+
+  test("burn-on-close wipes subdomain closed alone when entry matches suffix", async () => {
+    const h = await loadShieldBackground({
+      tabs: [
+        ACTIVE_HTTP_TAB,
+        { id: 2, windowId: 1, active: false, url: "http://sub.example.com/a" },
+      ],
+      initialStorage: { config: { burn_on_close_hosts: ["example.com"] } },
+    });
+    await h.flush();
+    await h.fireTabRemoved(2);
+    await h.flush(8);
+    assert.equal(h.browsingDataCalls.length, 1);
+    const hosts = h.browsingDataCalls[0].options.hostnames;
+    assert.ok(hosts.includes("example.com") && hosts.includes("sub.example.com"),
+      `expected entry + closed subdomain, got ${JSON.stringify(hosts)}`);
+  });
+
+  test("late DNS resolution after timeout is not cached by timed-out lookup", async () => {
+    const clock = new FakeClock();
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB], clock });
+    await h.flush();
+    const resolvers = [];
+    h.dnsHandler = () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    const p1 = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "late1" }));
+    await h.flush();
+    clock.tick(30);
+    await h.flush();
+    await p1;
+    assert.equal(resolvers.length, 1);
+    // Resolve the abandoned lookup late; it must not populate the cache.
+    resolvers[0]({ addresses: ["93.184.216.34"], canonicalName: "" });
+    await h.flush();
+    const p2 = h.fireWebRequest("onBeforeRequest", subresource({ requestId: "late2" }));
+    await h.flush();
+    clock.tick(30);
+    await h.flush();
+    await p2;
+    assert.equal(resolvers.length, 2, "second request performs a fresh resolve");
+  });
+});
+
+describe("zen-shield background: v1.0 startup revision and allowlisted main-frame", () => {
+  test("stored revision is restored at startup and subsequent mutation increments it", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { revision: 5, config: { gpc_enabled: true } },
+    });
+    await h.flush();
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.revision, 5);
+    const up = await h.sendMessage({
+      type: "updateConfig",
+      patch: { gpc_enabled: false },
+      baseRevision: 5,
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.data.revision, 6);
+    assert.equal(h.storageStore.revision, 6);
+  });
+
+  test("allowlisted main-frame direct navigation forwards empty initiator and config", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { config: { allowlist_hosts: ["allowed.test"] } },
+    });
+    await h.flush();
+    let seen = null;
+    withCore(h, {
+      on_before_request: (req) => {
+        seen = req;
+        return { ok: true, before_request: { cancel: false, redirect_url: null } };
+      },
+    });
+    const res = await h.fireWebRequest("onBeforeRequest", {
+      requestId: "allow-mf",
+      url: "https://allowed.test/page?utm_source=keep",
+      type: "main_frame",
+      tabId: 9,
+      method: "GET",
+    });
+    assert.ok(!res || res.cancel !== true, "allowlisted main-frame not blocked");
+    assert.ok(seen, "core consulted");
+    assert.equal(seen.url, "https://allowed.test/page?utm_source=keep");
+    assert.equal(initiatorOf(seen) || "", "");
+    assert.equal(seen.is_main_frame, true);
+    assert.equal(seen.method, "GET");
+    const init = h.wasm.calls.find((c) => c.cmd === "init");
+    assert.ok(init.config.allowlist_hosts.includes("allowed.test"), "allowlist passed to core init");
   });
 });

@@ -86,12 +86,35 @@ function makeState(over = {}) {
   return {
     ready: true,
     error: null,
+    revision: 0,
     host: "example.com",
     isHttp: true,
     paused: false,
     burnOnClose: false,
     stats: { blocked: 3, cookieblocked: 1, urlsCleaned: 2, learnedTrackers: 4 },
-    domains: [{ domain: "tracker.test", state: "auto", seenSites: 2 }],
+    domains: [
+      {
+        domain: "tracker.test",
+        state: "auto",
+        effectiveState: "allow",
+        seenSites: 2,
+        signals: {
+          cookie_entropy: false,
+          set_cookie_entropy: false,
+          etag_reid: false,
+          query_id_entropy: false,
+          cname_cloaked: false,
+        },
+      },
+    ],
+    diagnostics: {
+      engine: "blood-browser-wasm",
+      wasmReady: true,
+      schema: 3,
+      learnedDomains: 4,
+      statsSince: "session",
+      lastError: null,
+    },
     ...over,
     config: { ...DEFAULT_CONFIG, ...(over.config || {}) },
   };
@@ -112,7 +135,11 @@ async function withPopup({ handler, state, clock, tabs, initialState } = {}) {
       if (msg.type === "retry") return { ok: true, data: current };
       if (msg.type === "updateConfig") {
         current.config = { ...current.config, ...(msg.patch || {}) };
-        return { ok: true, data: { config: current.config } };
+        current.revision = (Number.isInteger(current.revision) ? current.revision : 0) + 1;
+        return {
+          ok: true,
+          data: { config: current.config, revision: current.revision, stats: current.stats },
+        };
       }
       if (msg.type === "resetConfig") {
         current.config = {
@@ -120,13 +147,32 @@ async function withPopup({ handler, state, clock, tabs, initialState } = {}) {
           allowlist_hosts: [],
           burn_on_close_hosts: [],
         };
-        return { ok: true, data: { config: current.config } };
+        current.revision = (Number.isInteger(current.revision) ? current.revision : 0) + 1;
+        return { ok: true, data: { config: current.config, revision: current.revision } };
       }
       if (msg.type === "setDomainOverride") {
         current.domains = current.domains.map((d) =>
           d.domain === msg.domain ? { ...d, state: msg.state } : d
         );
-        return { ok: true, data: { domains: current.domains } };
+        return { ok: true, data: { domains: current.domains, stats: current.stats } };
+      }
+      if (msg.type === "resetStats") {
+        current.stats = { blocked: 0, cookieblocked: 0, urlsCleaned: 0, learnedTrackers: 0 };
+        return { ok: true, data: { stats: current.stats, revision: current.revision } };
+      }
+      if (msg.type === "clearLearned") {
+        return { ok: true, data: { stats: current.stats, revision: current.revision } };
+      }
+      if (msg.type === "exportSettings") {
+        const backup = {
+          schema: 1,
+          config: current.config,
+          exportedAt: "2026-01-01T00:00:00.000Z",
+        };
+        return { ok: true, data: { backup, json: JSON.stringify(backup, null, 2) } };
+      }
+      if (msg.type === "importSettings") {
+        return { ok: true, data: { config: current.config, revision: current.revision } };
       }
       if (msg.type === "site") {
         if (msg.action === "pause") current.paused = true;
@@ -556,9 +602,9 @@ describe("zen-shield popup: site actions and domains", () => {
     await h.flush();
     assert.equal(wipeCalls, 0, "wipe requires confirmation");
     assert.ok(!messages.some((m) => m.type === "site" && m.action === "wipe"));
-    assert.match(h.visibleText(), /Clear cookies and storage for example\.com/i);
+    assert.match(h.visibleText(), /Clear cookies and local storage for example\.com\?/i);
     assert.match(h.visibleText(), /signed out/i);
-    h.click(h.buttonByText(/^Clear data$/i) || h.$("wipe-confirm-btn"));
+    h.click(h.buttonByText(/^Clear cookies & storage$/i) || h.$("wipe-confirm-btn"));
     await h.flush();
     await h.flush();
     assert.equal(wipeCalls, 1);
@@ -785,9 +831,10 @@ describe("zen-shield popup: timers, focus and static checks", () => {
     const css = readText(POPUP_CSS);
     for (const needle of [
       "#f6f7f9",
-      "#0e1015",
+      "#0b0f16",
       "#047857",
       "#34d399",
+      "#7d899c",
       "prefers-color-scheme: dark",
       "color-scheme: light dark",
       ":focus-visible",
@@ -807,5 +854,500 @@ describe("zen-shield popup: timers, focus and static checks", () => {
     assert.match(html, /role="tabpanel"/);
     assert.match(html, /id="tab-overview"/);
     assert.match(html, /id="tab-settings"/);
+  });
+});
+
+describe("zen-shield popup: v1.0 shell, sites, stats, domains, backup", () => {
+  test("shell CSS is sticky with max-height 600px, contrast tokens and distinct Auto/Allow states", () => {
+    const css = readText(POPUP_CSS);
+    const html = readText(POPUP_HTML);
+    const bodyBlock = css.match(/body\s*\{([^}]*)\}/);
+    assert.ok(bodyBlock, "body rule present");
+    for (const decl of [
+      /width:\s*360px/,
+      /max-width:\s*100vw/,
+      /max-height:\s*600px/,
+      /overflow-y:\s*auto/,
+    ]) {
+      assert.match(bodyBlock[1], decl, `body rule missing ${decl}`);
+    }
+    assert.match(css, /\.header\s*\{[^}]*position:\s*sticky/s);
+    assert.match(css, /\.tabs\s*\{[^}]*position:\s*sticky/s);
+    assert.match(css, /\[role="tabpanel"\]|\.tab-panel/);
+    assert.ok(html.includes('tabindex="0"'), "tabpanels keyboard focusable");
+    assert.ok(css.includes("prefers-reduced-motion"), "reduced motion honored");
+    assert.ok(!/\sstyle\s*=/i.test(html), "no inline styles in popup.html");
+    assert.ok(!/\son[a-z]+\s*=/i.test(html), "no inline handlers");
+    assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), "no inline scripts");
+    assert.ok(!/<style[\s>]/i.test(html), "no inline style block");
+
+    // Contrast check helper (WCAG relative luminance).
+    const lum = (hex) => {
+      const c = hex.replace("#", "");
+      const rgb = [0, 2, 4].map((i) => parseInt(c.slice(i, i + 2), 16) / 255);
+      const lin = rgb.map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const contrast = (a, b) => {
+      const l1 = lum(a);
+      const l2 = lum(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    assert.ok(css.includes("--switch-off: #7d899c"), "light off-switch token");
+    assert.ok(css.includes("--switch-off: #7f8ca0"), "dark off-switch token");
+    assert.ok(contrast("#7d899c", "#ffffff") >= 3, "light off-switch >= 3:1 against card");
+    assert.ok(contrast("#7f8ca0", "#141922") >= 3, "dark off-switch >= 3:1 against card");
+    // Auto accent vs Allow neutral info outline must be visually distinct.
+    assert.match(css, /\.seg-btn\[aria-pressed="true"\]\[data-state="auto"\][^}]*background:\s*var\(--accent\)/s);
+    assert.match(css, /\.seg-btn\[aria-pressed="true"\]\[data-state="allow"\][^}]*background:\s*var\(--info-soft\)/s);
+    assert.match(css, /255px|min-height:\s*32px|32px/);
+  });
+
+  test("!ready disables all settings/site/domain controls with unavailable note; Retry works", async () => {
+    const domains = [
+      {
+        domain: "tracker.test",
+        state: "auto",
+        effectiveState: "cookieblock",
+        seenSites: 2,
+        signals: { query_id_entropy: true },
+      },
+    ];
+    let ready = false;
+    const { h, messages } = await withPopup({
+      state: makeState({ ready: false, error: "init_failed", domains }),
+      handler: (msg, current) => {
+        if (msg.type === "getState") {
+          return { ok: true, data: { ...current, ready, error: ready ? null : "init_failed" } };
+        }
+        if (msg.type === "retry") {
+          ready = true;
+          return {
+            ok: true,
+            data: { ...current, ready: true, error: null, diagnostics: current.diagnostics },
+          };
+        }
+        return undefined;
+      },
+    });
+    assert.equal(h.$("unavailable-note").hidden, false);
+    assert.match(h.$("unavailable-note").textContent, /Protection is unavailable\. Retry above to change settings\./);
+    for (const key of SETTINGS_CONFIG_KEYS) {
+      const c = control(h, key);
+      assert.ok(c, `control exists ${key}`);
+      assert.equal(c.disabled, true, `${key} disabled while !ready`);
+    }
+    assert.equal(h.$("reset-stats-btn").disabled, true);
+    assert.equal(h.$("reset-learned-btn").disabled, true);
+    assert.equal(h.$("add-paused-btn").disabled, true);
+    assert.equal(h.$("add-burn-btn").disabled, true);
+    assert.equal(h.$("export-settings-btn").disabled, true);
+    assert.equal(h.$("apply-import-btn").disabled, true);
+    const seg = [...h.document.querySelectorAll("button")].find((b) =>
+      b.getAttribute("data-state") === "block"
+    );
+    assert.ok(seg && seg.disabled === true, "domain override disabled while !ready");
+    assert.equal(h.$("retry-btn").disabled, false, "retry remains available");
+    const before = messages.filter((m) => m.type === "updateConfig").length;
+    h.setChecked(control(h, "gpc_enabled"), false);
+    await h.flush();
+    assert.equal(messages.filter((m) => m.type === "updateConfig").length, before,
+      "no config mutation while !ready");
+
+    h.click(h.$("retry-btn"));
+    await h.flush();
+    await h.flush();
+    assert.ok(messages.some((m) => m.type === "retry"));
+    assert.equal(h.$("unavailable-note").hidden, true, "unavailable note clears after retry");
+    assert.equal(control(h, "gpc_enabled").disabled, false, "controls re-enabled after ready");
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("Sites card adds normalized paused/burn hosts, removes entries, validates input, sends baseRevision", async () => {
+    const state = makeState({ revision: 7 });
+    const { h, messages } = await withPopup({ state });
+    assert.match(h.$("paused-site-list").textContent, /No paused sites\./);
+    assert.match(h.$("burn-site-list").textContent, /No burn-on-close sites\./);
+    assert.match(h.$("hint-sites").textContent, /subdomains/i);
+
+    h.setValue(h.$("paused-site-input"), "  Example.COM. ");
+    h.click(h.$("add-paused-btn"));
+    await h.flush();
+    await h.flush();
+    let call = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.ok(call, "paused add sends updateConfig");
+    assert.deepEqual(call.patch, { allowlist_hosts: ["example.com"] });
+    assert.equal(call.baseRevision, 7, "baseRevision sent");
+    assert.match(h.$("paused-site-list").textContent, /example\.com/);
+    assert.ok(h.$("paused-site-list").querySelectorAll("button").length >= 1, "remove button rendered");
+
+    h.setValue(h.$("burn-site-input"), "*.Burn.TEST");
+    h.click(h.$("add-burn-btn"));
+    await h.flush();
+    await h.flush();
+    call = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.deepEqual(call.patch, { burn_on_close_hosts: ["burn.test"] });
+    assert.equal(typeof call.baseRevision, "number");
+    assert.match(h.$("burn-site-list").textContent, /burn\.test/);
+
+    // Invalid host shows inline error and sends no mutation.
+    const countBefore = messages.filter((m) => m.type === "updateConfig").length;
+    h.setValue(h.$("paused-site-input"), "bad host");
+    h.click(h.$("add-paused-btn"));
+    await h.flush();
+    assert.equal(h.$("paused-site-error").hidden, false);
+    assert.match(h.$("paused-site-error").textContent, /valid site|example\.com/i);
+    assert.equal(messages.filter((m) => m.type === "updateConfig").length, countBefore);
+
+    // Remove paused entry.
+    const removePaused = [...h.$("paused-site-list").querySelectorAll("button")]
+      .find((b) => /Remove/i.test(b.textContent || b.getAttribute("aria-label") || ""));
+    assert.ok(removePaused, "paused remove button");
+    h.click(removePaused);
+    await h.flush();
+    await h.flush();
+    call = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.deepEqual(call.patch, { allowlist_hosts: [] });
+    assert.match(h.$("paused-site-list").textContent, /No paused sites\./);
+
+    // Remove burn entry.
+    const removeBurn = [...h.$("burn-site-list").querySelectorAll("button")]
+      .find((b) => /Remove/i.test(b.textContent || b.getAttribute("aria-label") || ""));
+    assert.ok(removeBurn, "burn remove button");
+    h.click(removeBurn);
+    await h.flush();
+    await h.flush();
+    call = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.deepEqual(call.patch, { burn_on_close_hosts: [] });
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("stats reset and reset learned confirm flow (copy, cancel, confirm, single-flight)", async () => {
+    let releaseClear;
+    let clearCalls = 0;
+    const { h, messages } = await withPopup({
+      state: makeState({ revision: 4 }),
+      handler: (msg, current) => {
+        if (msg.type === "resetStats") {
+          current.stats = { blocked: 0, cookieblocked: 0, urlsCleaned: 0, learnedTrackers: 0 };
+          return { ok: true, data: { stats: current.stats, revision: current.revision } };
+        }
+        if (msg.type === "clearLearned") {
+          clearCalls++;
+          if (clearCalls === 1) {
+            return new Promise((resolve) => {
+              releaseClear = () => resolve({ ok: true, data: { stats: current.stats, revision: current.revision + 1 } });
+            });
+          }
+          return { ok: true, data: { stats: current.stats, revision: current.revision + 1 } };
+        }
+        return undefined;
+      },
+    });
+    assert.match(h.$("stats-caption").textContent, /This session/);
+
+    // Reset stats.
+    h.click(h.$("reset-stats-btn"));
+    await h.flush();
+    await h.flush();
+    assert.ok(messages.some((m) => m.type === "resetStats"));
+    assert.equal(h.$("stat-blocked").textContent, "0");
+    assert.equal(h.$("stat-cookieblocked").textContent, "0");
+    assert.equal(h.$("stat-urls").textContent, "0");
+    assert.equal(h.$("stat-learned").textContent, "0");
+    assert.match(h.$("footer-status").textContent, /Stats reset/i);
+
+    // Open confirm, cancel is safe.
+    assert.equal(h.$("reset-learned-confirm").hidden, true);
+    h.click(h.$("reset-learned-btn"));
+    await h.flush();
+    assert.equal(h.$("reset-learned-confirm").hidden, false);
+    assert.match(h.$("reset-learned-text").textContent, /Clear learned trackers\?/);
+    assert.match(h.$("reset-learned-text").textContent, /manual domain rules are kept|Per-domain rules you set are kept/i);
+    h.click(h.$("reset-learned-cancel-btn"));
+    await h.flush();
+    assert.equal(h.$("reset-learned-confirm").hidden, true);
+    assert.equal(messages.filter((m) => m.type === "clearLearned").length, 0, "cancel sends nothing");
+
+    // Confirm starts mutation; double click is single-flight and disabled while busy.
+    h.click(h.$("reset-learned-btn"));
+    await h.flush();
+    h.click(h.$("reset-learned-confirm-btn"));
+    h.click(h.$("reset-learned-confirm-btn"));
+    await h.flush();
+    assert.equal(clearCalls, 1, "single-flight clearLearned");
+    assert.equal(h.$("reset-learned-confirm-btn").disabled, true, "confirm disabled while busy");
+    releaseClear();
+    await h.flush();
+    await h.flush();
+    assert.equal(h.$("reset-learned-confirm").hidden, true);
+    assert.match(h.$("footer-status").textContent, /Learned tracker data cleared/i);
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("updateConfig sends baseRevision; stale_revision refreshes state and toasts instead of stale rollback", async () => {
+    let stale = true;
+    const { h, messages } = await withPopup({
+      state: makeState({ revision: 5 }),
+      handler: (msg, current) => {
+        if (msg.type === "updateConfig") {
+          if (stale) {
+            stale = false;
+            // Simulate another context having changed config + revision.
+            current.config = { ...current.config, gpc_enabled: false, referer_trim_enabled: true };
+            current.revision = 6;
+            return { ok: false, error: { code: "stale_revision", message: "stale" } };
+          }
+          current.config = { ...current.config, ...(msg.patch || {}) };
+          current.revision = (current.revision || 0) + 1;
+          return { ok: true, data: { config: current.config, revision: current.revision, stats: current.stats } };
+        }
+        return undefined;
+      },
+    });
+    const gpc = control(h, "gpc_enabled");
+    assert.equal(gpc.checked, true);
+    h.setChecked(gpc, false);
+    await h.flush();
+    await h.flush();
+    await h.flush();
+    const call = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.equal(call.baseRevision, 5, "baseRevision from state revision");
+    const getStateCount = messages.filter((m) => m.type === "getState").length;
+    assert.ok(getStateCount >= 2, "refresh via getState after error");
+    assert.equal(control(h, "gpc_enabled").checked, false, "UI shows refreshed server state");
+    assert.match(h.$("footer-status").textContent, /Settings changed elsewhere|Refreshed/i);
+    // Successful mutation then uses refreshed revision 6.
+    h.setChecked(control(h, "referer_trim_enabled"), false);
+    await h.flush();
+    await h.flush();
+    const call2 = messages.filter((m) => m.type === "updateConfig").at(-1);
+    assert.equal(call2.baseRevision, 6, "uses refreshed baseRevision");
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("domain override error triggers refresh rollback, not stale optimistic state", async () => {
+    const { h, messages } = await withPopup({
+      state: makeState({
+        domains: [
+          {
+            domain: "tracker.test",
+            state: "auto",
+            effectiveState: "cookieblock",
+            seenSites: 3,
+            signals: { query_id_entropy: true },
+          },
+        ],
+      }),
+      handler: (msg) => {
+        if (msg.type === "setDomainOverride") {
+          return { ok: false, error: { code: "config_failed", message: "save failed" } };
+        }
+        return undefined;
+      },
+    });
+    const item = [...h.document.querySelectorAll("li")].find((li) => li.textContent.includes("tracker.test"));
+    assert.ok(item);
+    const allowBtn = item.querySelectorAll("button").find((b) => b.textContent.trim() === "Allow");
+    h.click(allowBtn);
+    await h.flush();
+    await h.flush();
+    await h.flush();
+    assert.ok(messages.some((m) => m.type === "setDomainOverride"));
+    assert.ok(messages.filter((m) => m.type === "getState").length >= 2, "refresh after error");
+    const refreshed = [...h.document.querySelectorAll("li")].find((li) => li.textContent.includes("tracker.test"));
+    const autoBtn = refreshed.querySelectorAll("button").find((b) => b.textContent.trim() === "Auto");
+    assert.equal(autoBtn.getAttribute("aria-pressed"), "true", "auto restored from refresh");
+    assert.match(h.$("footer-status").textContent, /couldn't be saved|try again/i);
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("domain list shows Seen on N sites, why text, Auto vs Allow state; search and filters work", async () => {
+    const domains = [
+      {
+        domain: "tracker.test",
+        state: "auto",
+        effectiveState: "cookieblock",
+        seenSites: 3,
+        signals: { query_id_entropy: true, etag_reid: true },
+      },
+      {
+        domain: "clean.test",
+        state: "auto",
+        effectiveState: "allow",
+        seenSites: 1,
+        signals: {},
+      },
+      {
+        domain: "manual.test",
+        state: "allow",
+        effectiveState: "allow",
+        seenSites: 2,
+        signals: {},
+      },
+      {
+        domain: "blocked.test",
+        state: "auto",
+        effectiveState: "block",
+        seenSites: 5,
+        signals: { cookie_entropy: true },
+      },
+    ];
+    const { h, messages } = await withPopup({ state: makeState({ domains }) });
+    const rowFor = (name) =>
+      [...h.document.querySelectorAll("li")].find((li) => li.textContent.includes(name));
+    assert.match(rowFor("tracker.test").textContent, /Seen on 3 sites/);
+    assert.match(rowFor("tracker.test").textContent, /Effective: cookie-blocked · learned from query IDs, ETags/);
+    assert.match(rowFor("clean.test").textContent, /Auto · no tracking signals yet/);
+    assert.match(rowFor("manual.test").textContent, /Manual: allow/);
+    assert.match(rowFor("blocked.test").textContent, /Effective: blocked · learned from cookies/);
+    assert.ok(!/\bSeen on 3$/.test(rowFor("tracker.test").textContent), "not bare count");
+
+    // Auto selected on auto; Allow selected on manual, labels distinct.
+    const trackerRow = rowFor("tracker.test");
+    const autoBtn = trackerRow.querySelectorAll("button").find((b) => b.textContent.trim() === "Auto");
+    const allowBtn = trackerRow.querySelectorAll("button").find((b) => b.textContent.trim() === "Allow");
+    assert.equal(autoBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(allowBtn.getAttribute("aria-pressed"), "false");
+    const manualRow = rowFor("manual.test");
+    const manualAllow = manualRow.querySelectorAll("button").find((b) => b.textContent.trim() === "Allow");
+    assert.equal(manualAllow.getAttribute("aria-pressed"), "true");
+
+    // Search filters rows.
+    const search = h.$("domain-search");
+    assert.equal(search.getAttribute("placeholder"), "Search domains");
+    h.setValue(search, "track");
+    await h.flush();
+    let names = [...h.document.querySelectorAll("li")].map((li) => li.textContent).join(" ");
+    assert.match(names, /tracker\.test/);
+    assert.doesNotMatch(names, /clean\.test/);
+    assert.doesNotMatch(names, /blocked\.test/);
+    h.setValue(search, "zzz-no-match");
+    await h.flush();
+    assert.match(h.$("domain-list").textContent, /No domains match your search/i);
+    h.setValue(search, "");
+    await h.flush();
+
+    // Filter chips.
+    const countRows = () => [...h.document.querySelectorAll("li")]
+      .filter((li) => /data-domain/.test(li.outerHTML || "") ||
+        ["tracker.test", "clean.test", "manual.test", "blocked.test"].some((n) => li.textContent.includes(n)))
+      .length;
+    h.click(h.$("filter-manual"));
+    await h.flush();
+    assert.equal(h.$("filter-manual").getAttribute("aria-pressed"), "true");
+    names = [...h.document.querySelectorAll("li")].map((li) => li.textContent).join(" ");
+    assert.match(names, /manual\.test/);
+    assert.doesNotMatch(names, /tracker\.test/);
+    assert.doesNotMatch(names, /clean\.test/);
+    h.click(h.$("filter-blocked"));
+    await h.flush();
+    names = [...h.document.querySelectorAll("li")].map((li) => li.textContent).join(" ");
+    assert.match(names, /tracker\.test/);
+    assert.match(names, /blocked\.test/);
+    assert.doesNotMatch(names, /clean\.test/);
+    h.click(h.$("filter-all"));
+    await h.flush();
+    assert.equal(countRows(), 4);
+    // Clicking Allow on tracker sends override and updates why.
+    const tr = rowFor("tracker.test");
+    const allow2 = tr.querySelectorAll("button").find((b) => b.textContent.trim() === "Allow");
+    h.click(allow2);
+    await h.flush();
+    await h.flush();
+    const call = messages.filter((m) => m.type === "setDomainOverride").at(-1);
+    assert.ok(call && call.domain === "tracker.test" && call.state === "allow");
+    assert.equal(h.errors.length, 0);
+  });
+
+  test("backup export/import UI and diagnostics privacy (no host/domain/url strings)", async () => {
+    const state = makeState({
+      revision: 3,
+      config: { gpc_enabled: false, allowlist_hosts: ["paused.example"] },
+      domains: [
+        {
+          domain: "secret-tracker.test",
+          state: "auto",
+          effectiveState: "cookieblock",
+          seenSites: 4,
+          signals: { cookie_entropy: true },
+        },
+      ],
+    });
+    let importPayload = null;
+    const { h, messages } = await withPopup({
+      state,
+      handler: (msg, current) => {
+        if (msg.type === "importSettings") {
+          importPayload = msg;
+          if (typeof msg.json === "string" && msg.json.includes("good")) {
+            current.config = { ...current.config, gpc_enabled: true, allowlist_hosts: [] };
+            current.revision = (current.revision || 0) + 1;
+            return { ok: true, data: { config: current.config, revision: current.revision } };
+          }
+          return { ok: false, error: { code: "invalid_backup", message: "invalid backup" } };
+        }
+        return undefined;
+      },
+    });
+
+    // Export via UI.
+    assert.equal(h.$("export-result").hidden, true);
+    h.click(h.$("export-settings-btn"));
+    await h.flush();
+    await h.flush();
+    assert.ok(messages.some((m) => m.type === "exportSettings"));
+    assert.equal(h.$("export-result").hidden, false);
+    const exportedText = h.$("export-output").value;
+    const exported = JSON.parse(exportedText);
+    assert.equal(exported.schema, 1);
+    assert.equal(exported.config.gpc_enabled, false);
+    assert.deepEqual(exported.config.allowlist_hosts, ["paused.example"]);
+    assert.ok(!("domains" in exported) && !("heuristicSnapshot" in exported));
+    h.click(h.$("copy-json-btn"));
+    await h.flush();
+    assert.ok((h.clipboardCalls || []).includes(exportedText), "Copy JSON copies exported JSON");
+
+    // Invalid import shows friendly error and doesn't change config.
+    h.setValue(h.$("import-input"), "not-json");
+    h.click(h.$("apply-import-btn"));
+    await h.flush();
+    await h.flush();
+    assert.ok(importPayload && importPayload.type === "importSettings" && importPayload.json === "not-json");
+    assert.match(h.$("footer-status").textContent, /backup isn't valid|Nothing changed/i);
+    assert.equal(control(h, "gpc_enabled").checked, false, "invalid import leaves settings untouched");
+    assert.equal(control(h, "gpc_enabled").disabled, false, "controls re-enabled after error");
+
+    // Valid import updates UI via refresh.
+    h.setValue(h.$("import-input"), JSON.stringify({ schema: 1, config: { ...DEFAULT_CONFIG, gpc_enabled: true }, note: "good" }));
+    h.click(h.$("apply-import-btn"));
+    await h.flush();
+    await h.flush();
+    assert.match(h.$("footer-status").textContent, /Settings imported/i);
+    assert.equal(control(h, "gpc_enabled").checked, true, "valid import updates UI");
+
+    // Copy diagnostics: JSON only counts/versions, no host/domain/url names.
+    h.click(h.$("copy-diagnostics-btn"));
+    await h.flush();
+    await h.flush();
+    assert.equal(h.$("diagnostics-result").hidden, false);
+    const diagText = h.$("diagnostics-output").value;
+    assert.ok((h.clipboardCalls || []).includes(diagText), "diagnostics copied to clipboard");
+    const diag = JSON.parse(diagText);
+    assert.equal(diag.diagnostics.engine, "blood-browser-wasm");
+    assert.equal(diag.diagnostics.schema, 3);
+    assert.equal(typeof diag.stats.blocked, "number");
+    assert.equal(typeof diag.stats.learnedTrackers, "number");
+    for (const leak of [
+      "secret-tracker.test",
+      "paused.example",
+      "example.com",
+      "http://",
+      "https://",
+      "tracker.test",
+    ]) {
+      assert.ok(!diagText.includes(leak), `diagnostics leaked: ${leak}`);
+    }
+    assert.equal(h.errors.length, 0);
   });
 });

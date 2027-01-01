@@ -136,4 +136,112 @@ describe("wasm_bridge shieldCallSync", () => {
     const res = clone(await h.eval("shieldCallSync({cmd:'get_state'})"));
     assert.equal(res.ok, true, "bridge can retry init after a failure");
   });
+
+  test("reset invalidates live exports and calls return not_ready while pending", async () => {
+    const h = await loadBridge();
+    assert.equal((await h.call({ cmd: "get_state" })).ok, true);
+    h.eval("initShieldWasm.reset()");
+    const afterReset = await h.call({ cmd: "get_state" });
+    assert.equal(afterReset.ok, false);
+    assert.equal(afterReset.error, "not_ready", "calls after reset fail with not_ready");
+
+    // Start a new init that hangs: while pending, calls must still return not_ready.
+    h.wasmControl.hangFetch = true;
+    const pending = h.eval("initShieldWasm()");
+    await h.flush();
+    const whilePending = await h.call({ cmd: "get_state" });
+    assert.equal(whilePending.ok, false);
+    assert.equal(whilePending.error, "not_ready");
+    // Recover with reset + non-hanging init.
+    h.wasmControl.hangFetch = false;
+    h.eval("initShieldWasm.reset()");
+    await h.eval("initShieldWasm()");
+    await h.flush();
+    assert.equal((await h.call({ cmd: "get_state" })).ok, true, "recovers after reset");
+    void pending;
+  });
+
+  test("generation race: superseded late init cannot overwrite newer ready exports", async () => {
+    const h = createHarness({ extDir: SHIELD_EXT });
+    await h.load(["wasm_bridge.js"]);
+    let oldFetchResolve = null;
+    let fetchCount = 0;
+    let instantiateCount = 0;
+    h.wasmControl.fetchHook = () => {
+      fetchCount++;
+      if (fetchCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: () =>
+            new Promise((resolve) => {
+              oldFetchResolve = () => resolve(new ArrayBuffer(8));
+            }),
+        };
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) };
+    };
+    // A stale instantiation would install a poison export if it won the race.
+    h.wasmControl.instantiateHook = async (bytes, imports, harness) => {
+      instantiateCount++;
+      if (instantiateCount >= 2) {
+        const memory = harness.wasmExports.memory;
+        const poison = {
+          memory,
+          alloc: () => 0,
+          dealloc: () => {},
+          shield_call: () => 0n,
+        };
+        return { module: {}, instance: { exports: poison } };
+      }
+      return { module: {}, instance: { exports: harness.wasmExports } };
+    };
+
+    const oldInit = h.eval("initShieldWasm()");
+    await h.flush();
+    // Supersede the hung generation, then start a fresh successful init.
+    h.eval("initShieldWasm.reset()");
+    await h.eval("initShieldWasm()");
+    await h.flush();
+    const ready = clone(await h.eval("shieldCallSync({cmd:'get_state'})"));
+    assert.equal(ready.ok, true, "new generation is live");
+
+    // Now let the abandoned generation finish late.
+    oldFetchResolve();
+    await oldInit;
+    await h.flush();
+    const afterLate = clone(await h.eval("shieldCallSync({cmd:'get_state'})"));
+    assert.equal(afterLate.ok, true, "late superseded init did not overwrite ready exports");
+    assert.equal(instantiateCount, 2, "stale generation still instantiated but was discarded");
+    // Calling init again while current exports are live reuses them, no new fetch.
+    const before = fetchCount;
+    await h.eval("initShieldWasm()");
+    assert.equal(fetchCount, before, "init is idempotent when current exports are live");
+  });
+
+  test("timed-out init reset prevents stale exports from becoming callable", async () => {
+    const h = createHarness({ extDir: SHIELD_EXT });
+    await h.load(["wasm_bridge.js"]);
+    let release;
+    h.wasmControl.fetchHook = () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: () =>
+        new Promise((resolve) => {
+          release = () => resolve(new ArrayBuffer(8));
+        }),
+    });
+    const stale = h.eval("initShieldWasm()");
+    await h.flush();
+    h.eval("initShieldWasm.reset()");
+    const notReady = clone(await h.eval("shieldCallSync({cmd:'get_state'})"));
+    assert.equal(notReady.ok, false);
+    assert.equal(notReady.error, "not_ready");
+    release();
+    await stale;
+    await h.flush();
+    const stillNotReady = clone(await h.eval("shieldCallSync({cmd:'get_state'})"));
+    assert.equal(stillNotReady.ok, false, "stale resolution must not make exports live after reset");
+    assert.equal(stillNotReady.error, "not_ready");
+  });
 });
