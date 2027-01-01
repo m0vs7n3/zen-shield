@@ -58,6 +58,7 @@ const DNS_MAX_ENTRIES = 2048;
 const MAX_KNOWN_DOMAINS = 1000;
 const MAX_SNAPSHOT_DOMAINS = 500;
 const MAX_SNAPSHOT_FIRST_PARTIES = 100;
+const MAX_LIST_ENTRIES = 256;
 const TRACKER_STATES = ["allow", "cookieblock", "block"];
 const TRACKER_STATE_SET = new Set(TRACKER_STATES);
 const ENGINE_NAME = "zen-shield-wasm";
@@ -283,9 +284,9 @@ function buildConfig(base, clean) {
   }
   for (const key of LIST_CONFIG_KEYS) {
     if (Array.isArray(patch[key])) {
-      out[key] = normalizeHostList(patch[key]);
+      out[key] = normalizeHostList(patch[key]).slice(0, MAX_LIST_ENTRIES);
     } else if (Array.isArray(source[key])) {
-      out[key] = normalizeHostList(source[key]);
+      out[key] = normalizeHostList(source[key]).slice(0, MAX_LIST_ENTRIES);
     } else {
       out[key] = [];
     }
@@ -749,6 +750,13 @@ function recordThirdParty(tabId, domain) {
 function getInitiatorUrl(details) {
   const originUrl = typeof details.originUrl === "string" ? details.originUrl : "";
   const documentUrl = typeof details.documentUrl === "string" ? details.documentUrl : "";
+  // A top-level navigation is initiated only by what the browser reports
+  // (originUrl/documentUrl). Never fall back to the tab's previous URL: a
+  // typed address-bar navigation to a private host after visiting a public
+  // page must keep an empty initiator and stay allowed.
+  if (details.type === "main_frame") {
+    return originUrl || documentUrl || "";
+  }
   if (originUrl) return originUrl;
   if (documentUrl) return documentUrl;
   const tabId = details.tabId;
@@ -971,7 +979,11 @@ async function refreshAllBadges() {
 function rollbackWasmConfig(targetConfig) {
   if (!wasmReady) return;
   try {
-    shieldCallSync({ cmd: "update_config", config: coreConfigOf(targetConfig || config) });
+    shieldCallSync({
+      cmd: "update_config",
+      config: coreConfigOf(targetConfig || config),
+      now_ms: Date.now(),
+    });
   } catch (_err) {
     // Ignore rollback sync failure.
   }
@@ -991,7 +1003,11 @@ async function saveConfigCandidate(nextConfig, failureMessage) {
     return errorEnvelope("config_failed", failureMessage || "Failed to save configuration");
   }
   if (wasmReady) {
-    const res = shieldCallSync({ cmd: "update_config", config: coreConfigOf(nextConfig) });
+    const res = shieldCallSync({
+      cmd: "update_config",
+      config: coreConfigOf(nextConfig),
+      now_ms: Date.now(),
+    });
     if (!res || res.ok !== true) {
       if (revision === previousRevision) {
         try {
@@ -1603,6 +1619,18 @@ function handleUpdateConfig(msg) {
         return errorEnvelope("stale_revision", "Configuration changed; refresh and try again");
       }
     }
+    for (const key of LIST_CONFIG_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(patch, key) &&
+        Array.isArray(patch[key]) &&
+        patch[key].length > MAX_LIST_ENTRIES
+      ) {
+        return errorEnvelope(
+          "invalid_config",
+          `${key} cannot contain more than ${MAX_LIST_ENTRIES} entries`
+        );
+      }
+    }
     const clean = sanitizeConfigPatch(patch);
     const next = buildConfig(config, clean);
     if (JSON.stringify(next) === JSON.stringify(config)) {
@@ -1644,15 +1672,29 @@ function handleClearLearned() {
     if (!wasmReady) {
       return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
     }
+    const previousRevision = revision;
+    const pre = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
+    const preSnapshot = pre && pre.ok === true && pre.snapshot ? pre.snapshot : null;
     const res = shieldCallSync({ cmd: "clear_learned", now_ms: Date.now() });
     if (!res || res.ok !== true) {
       return errorEnvelope("wasm_error", (res && res.error) || "Failed to clear learned trackers");
     }
     if (res.stats) updateLastStats(res.stats);
     const exp = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
-    if (exp && exp.ok === true && exp.stats) updateLastStats(exp.stats);
-    const snapshot = exp && exp.ok === true && exp.snapshot ? exp.snapshot : null;
-    const nextRevision = revision + 1;
+    if (!exp || exp.ok !== true) {
+      if (revision === previousRevision && preSnapshot) {
+        const restored = shieldCallSync({
+          cmd: "import_state",
+          snapshot: preSnapshot,
+          now_ms: Date.now(),
+        });
+        if (restored && restored.ok === true && restored.stats) updateLastStats(restored.stats);
+      }
+      return errorEnvelope("wasm_error", (exp && exp.error) || "Failed to export state");
+    }
+    if (exp.stats) updateLastStats(exp.stats);
+    const snapshot = exp.snapshot || null;
+    const nextRevision = previousRevision + 1;
     try {
       if (snapshot) {
         await storageSetSafe({ heuristicSnapshot: snapshot, revision: nextRevision });
@@ -1661,6 +1703,16 @@ function handleClearLearned() {
         await storageSetSafe({ revision: nextRevision });
       }
     } catch (_e) {
+      // Persisting failed: roll back the core learner so memory and storage
+      // never diverge (otherwise cleared state could resurrect on restart).
+      if (revision === previousRevision && preSnapshot) {
+        const restored = shieldCallSync({
+          cmd: "import_state",
+          snapshot: preSnapshot,
+          now_ms: Date.now(),
+        });
+        if (restored && restored.ok === true && restored.stats) updateLastStats(restored.stats);
+      }
       return errorEnvelope("config_failed", "Failed to save learned state");
     }
     storedSnapshot = snapshot;
@@ -1674,7 +1726,7 @@ function handleResetStats() {
     if (!wasmReady) {
       return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
     }
-    const res = shieldCallSync({ cmd: "reset_stats" });
+    const res = shieldCallSync({ cmd: "reset_stats", now_ms: Date.now() });
     if (!res || res.ok !== true) {
       return errorEnvelope("wasm_error", (res && res.error) || "Failed to reset statistics");
     }
@@ -1733,7 +1785,7 @@ function validateImportedBackup(raw) {
       continue;
     }
     if (LIST_CONFIG_KEYS.includes(key)) {
-      if (!Array.isArray(value)) return null;
+      if (!Array.isArray(value) || value.length > MAX_LIST_ENTRIES) return null;
       for (const entry of value) {
         if (typeof entry !== "string") return null;
         if (!normalizeHostname(entry)) return null;
@@ -1893,6 +1945,9 @@ function handleSiteAction(msg) {
       let next;
       if (action === "pause") {
         const list = normalizeHostList([...config.allowlist_hosts, host]);
+        if (list.length > MAX_LIST_ENTRIES) {
+          return errorEnvelope("invalid_config", "Paused sites list is full");
+        }
         next = buildConfig(config, { allowlist_hosts: list });
       } else {
         const list = config.allowlist_hosts.filter(
@@ -2134,7 +2189,11 @@ addEventListenerSafe(browser.storage && browser.storage.onChanged, (changes, are
     let nextRevision = revision + 1;
     if (storedRev !== null && storedRev > revision) nextRevision = storedRev;
     if (wasmReady) {
-      const res = shieldCallSync({ cmd: "update_config", config: coreConfigOf(migrated) });
+      const res = shieldCallSync({
+        cmd: "update_config",
+        config: coreConfigOf(migrated),
+        now_ms: Date.now(),
+      });
       if (res && res.ok === true && res.stats) updateLastStats(res.stats);
     }
     config = migrated;
