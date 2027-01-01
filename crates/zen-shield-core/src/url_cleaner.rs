@@ -206,7 +206,7 @@ fn try_unwrap_redirect(host: &str, path: &str, query: &str) -> Option<String> {
         let kl = k.to_ascii_lowercase();
         if target_keys.contains(&kl.as_str()) {
             let decoded = percent_decode(v);
-            if decoded.starts_with("https://") || decoded.starts_with("http://") {
+            if has_http_scheme(&decoded) {
                 return Some(decoded);
             }
         }
@@ -303,6 +303,12 @@ fn strip_amazon_ref_path(host: &str, path: &str) -> (String, bool) {
     (path.to_string(), false)
 }
 
+fn has_http_scheme(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
 /// Clean tracking query parameters and unwrap safe redirectors from `raw_url`.
 pub fn clean_url(raw_url: &str) -> CleanResult {
     clean_url_with_options(raw_url, true, true)
@@ -337,7 +343,7 @@ fn clean_url_depth(
         bypassed,
     };
 
-    if depth > 3 || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://")) {
+    if depth > 3 || !has_http_scheme(raw_url) {
         return unchanged(false);
     }
 

@@ -115,9 +115,17 @@ pub enum ShieldRequest {
     },
     UpdateConfig {
         config: ShieldConfig,
+        #[serde(default)]
+        now_ms: u64,
     },
-    ClearLearned,
-    ResetStats {},
+    ClearLearned {
+        #[serde(default)]
+        now_ms: u64,
+    },
+    ResetStats {
+        #[serde(default)]
+        now_ms: u64,
+    },
     ImportState {
         #[serde(default)]
         snapshot: serde_json::Value,
@@ -150,7 +158,7 @@ pub enum ShieldRequest {
         origin_url: String,
         #[serde(default)]
         is_main_frame: bool,
-        #[serde(default = "default_http_method", alias = "http_method")]
+        #[serde(default = "default_http_method")]
         method: String,
         #[serde(default)]
         now_ms: u64,
@@ -278,32 +286,34 @@ impl ShieldResponse {
     }
 }
 
-fn is_valid_stored_host(value: &str) -> bool {
-    if value.is_empty() || value.trim() != value || value.len() > 253 {
-        return false;
-    }
-    if value.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    if value
-        .bytes()
-        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
-    {
-        return false;
-    }
-    value
-        .split('.')
-        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 
+fn is_valid_stored_host(value: &str) -> bool {
+    value.len() <= 253
+        && value.trim() == value
+        && (value.parse::<std::net::IpAddr>().is_ok() || is_valid_hostname(value))
+}
 /// Strictly validate/deserialize a persisted heuristic snapshot. Any malformed,
 /// oversized, or wrong-version payload returns `None` so callers never replace
 /// good state with garbage (and report `invalid_snapshot`).
-fn parse_snapshot_value(value: &serde_json::Value) -> Option<HeuristicSnapshot> {
+fn parse_snapshot_value(value: serde_json::Value) -> Option<HeuristicSnapshot> {
     if value.is_null() {
         return None;
     }
-    let snapshot: HeuristicSnapshot = serde_json::from_value(value.clone()).ok()?;
+    let snapshot: HeuristicSnapshot = serde_json::from_value(value).ok()?;
     if snapshot.version != SNAPSHOT_VERSION {
         return None;
     }
@@ -328,15 +338,64 @@ fn is_public_http_origin(url: &str) -> bool {
     extract_host(url).is_some_and(|host| !is_private_or_loopback_host(&host))
 }
 
-/// After URL cleaning/unwrapping, the resulting target must be a plain
-/// http(s) URL whose host is not a private/loopback/reserved destination.
+fn is_valid_target_hostname(host: &str) -> bool {
+    is_valid_hostname(host.strip_suffix('.').unwrap_or(host))
+}
+/// After URL cleaning/unwrapping, the resulting target must be an unambiguous
+/// WHATWG-style http(s) URL whose host is not private/loopback/reserved.
+/// Conservative: reject userinfo (`@`), percent escapes, backslashes anywhere,
+/// non-ASCII, whitespace/control, invalid hosts or ports.
 fn is_safe_cleaned_target(url: &str) -> bool {
-    if extract_origin(url).is_none() {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.bytes().any(|b| b == b'\\')
+    {
         return false;
     }
-    extract_host(url).is_some_and(|host| !is_private_or_loopback_host(&host))
+    // Authority ends at the first `/`, `?`, or `#`.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'%'))
+    {
+        return false;
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((v6, after)) = inner.split_once(']') else {
+            return false;
+        };
+        if !v6.contains(':') || v6.parse::<std::net::IpAddr>().is_err() {
+            return false;
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (v6, port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            Some(_) => return false,
+            None => (authority, None),
+        };
+        if !is_valid_target_hostname(host) {
+            return false;
+        }
+        (host, port)
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    !is_private_or_loopback_host(host)
 }
-
 #[derive(Debug, Default)]
 pub struct ShieldEngine {
     pub config: ShieldConfig,
@@ -369,6 +428,24 @@ impl ShieldEngine {
         s
     }
 
+    /// TTL-aware stats snapshot: prunes expired records when `now_ms > 0`
+    /// before computing live `learned_trackers`.
+    pub fn stats_snapshot_at(&mut self, now_ms: u64) -> ShieldStats {
+        self.learner.prune_expired(now_ms);
+        self.stats_snapshot()
+    }
+
+    fn stats_ok(&mut self, now_ms: u64) -> ShieldResponse {
+        let mut r = ShieldResponse::ok();
+        r.stats = Some(self.stats_snapshot_at(now_ms));
+        r
+    }
+
+    fn with_stats(&mut self, mut r: ShieldResponse, now_ms: u64) -> ShieldResponse {
+        r.stats = Some(self.stats_snapshot_at(now_ms));
+        r
+    }
+
     pub fn handle(&mut self, req: ShieldRequest) -> ShieldResponse {
         match req {
             ShieldRequest::Init {
@@ -376,80 +453,55 @@ impl ShieldEngine {
                 snapshot,
                 now_ms,
             } => {
-                if let Some(value) = snapshot {
-                    // Validate before mutating any engine state: an invalid
-                    // snapshot must leave config, learner, and stats untouched.
-                    let Some(snap) = parse_snapshot_value(&value) else {
-                        return ShieldResponse::error("invalid_snapshot");
-                    };
-                    let mut config = config;
-                    config.normalize();
-                    self.config = config;
-                    self.learner.import_snapshot(snap);
-                    if now_ms > 0 {
-                        self.learner.prune_expired(now_ms);
-                    }
-                } else {
-                    let mut config = config;
-                    config.normalize();
-                    self.config = config;
-                    if now_ms > 0 {
-                        self.learner.prune_expired(now_ms);
-                    }
-                }
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
-            }
-            ShieldRequest::UpdateConfig { config } => {
+                // Validate before mutating any engine state: an invalid
+                // snapshot must leave config, learner, and stats untouched.
+                let parsed = match snapshot {
+                    Some(value) => match parse_snapshot_value(value) {
+                        Some(snap) => Some(snap),
+                        None => return ShieldResponse::error("invalid_snapshot"),
+                    },
+                    None => None,
+                };
                 let mut config = config;
                 config.normalize();
                 self.config = config;
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
+                if let Some(snap) = parsed {
+                    self.learner.import_snapshot(snap);
+                }
+                self.stats_ok(now_ms)
             }
-            ShieldRequest::ClearLearned => {
+            ShieldRequest::UpdateConfig { config, now_ms } => {
+                let mut config = config;
+                config.normalize();
+                self.config = config;
+                self.stats_ok(now_ms)
+            }
+            ShieldRequest::ClearLearned { now_ms } => {
                 self.learner.clear_learned();
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
+                self.stats_ok(now_ms)
             }
-            ShieldRequest::ResetStats {} => {
+            ShieldRequest::ResetStats { now_ms } => {
                 self.stats = ShieldStats::default();
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
+                self.stats_ok(now_ms)
             }
             ShieldRequest::ImportState { snapshot, now_ms } => {
-                let Some(snap) = parse_snapshot_value(&snapshot) else {
+                let Some(snap) = parse_snapshot_value(snapshot) else {
                     return ShieldResponse::error("invalid_snapshot");
                 };
                 self.learner.import_snapshot(snap);
-                if now_ms > 0 {
-                    self.learner.prune_expired(now_ms);
-                }
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
+                self.stats_ok(now_ms)
             }
             ShieldRequest::ExportState { now_ms } => {
-                if now_ms > 0 {
-                    self.learner.prune_expired(now_ms);
-                }
                 let mut r = ShieldResponse::ok();
                 r.snapshot = Some(self.learner.export_snapshot_at(now_ms));
-                r.stats = Some(self.stats_snapshot());
-                r
+                self.with_stats(r, now_ms)
             }
             ShieldRequest::GetState {
                 page_url: _,
                 third_party_domains,
                 now_ms,
             } => {
-                if now_ms > 0 {
-                    self.learner.prune_expired(now_ms);
-                }
+                self.learner.prune_expired(now_ms);
                 let mut statuses = Vec::new();
                 for dom in third_party_domains {
                     let key = etld_plus_one(&dom);
@@ -482,9 +534,8 @@ impl ShieldEngine {
                     });
                 }
                 let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
                 r.domain_statuses = Some(statuses);
-                r
+                self.with_stats(r, now_ms)
             }
             ShieldRequest::SetDomainOverride {
                 domain,
@@ -492,9 +543,7 @@ impl ShieldEngine {
                 now_ms,
             } => {
                 self.learner.set_user_override(&domain, state, now_ms);
-                let mut r = ShieldResponse::ok();
-                r.stats = Some(self.stats_snapshot());
-                r
+                self.stats_ok(now_ms)
             }
             ShieldRequest::CleanUrl { url } => {
                 let (strip_params, unwrap_redirects) =
@@ -517,7 +566,10 @@ impl ShieldEngine {
                 is_main_frame,
                 method,
                 now_ms,
-            } => self.eval_before_request(&url, &origin_url, is_main_frame, &method, now_ms),
+            } => {
+                let r = self.eval_before_request(&url, &origin_url, is_main_frame, &method, now_ms);
+                self.with_stats(r, now_ms)
+            }
             ShieldRequest::OnDnsResolved {
                 url,
                 origin_url,
@@ -525,28 +577,45 @@ impl ShieldEngine {
                 resolved_ips,
                 cname,
                 now_ms,
-            } => self.eval_dns_resolved(
-                &url,
-                &origin_url,
-                is_main_frame,
-                &resolved_ips,
-                cname.as_deref(),
-                now_ms,
-            ),
+            } => {
+                let r = self.eval_dns_resolved(
+                    &url,
+                    &origin_url,
+                    is_main_frame,
+                    &resolved_ips,
+                    cname.as_deref(),
+                    now_ms,
+                );
+                self.with_stats(r, now_ms)
+            }
             ShieldRequest::OnBeforeSendHeaders {
                 url,
                 origin_url,
                 is_main_frame,
                 headers,
                 now_ms,
-            } => self.eval_before_send_headers(&url, &origin_url, is_main_frame, &headers, now_ms),
+            } => {
+                let mut r = self.eval_before_send_headers(
+                    &url,
+                    &origin_url,
+                    is_main_frame,
+                    &headers,
+                    now_ms,
+                );
+                r.stats = Some(self.stats_snapshot_at(now_ms));
+                r
+            }
             ShieldRequest::OnHeadersReceived {
                 url,
                 origin_url,
                 is_main_frame,
                 headers,
                 now_ms,
-            } => self.eval_headers_received(&url, &origin_url, is_main_frame, &headers, now_ms),
+            } => {
+                let r =
+                    self.eval_headers_received(&url, &origin_url, is_main_frame, &headers, now_ms);
+                self.with_stats(r, now_ms)
+            }
         }
     }
 
@@ -826,6 +895,57 @@ impl ShieldEngine {
         r
     }
 
+    #[inline(never)]
+    fn strip_send_cookieblock(
+        &mut self,
+        mutations: &mut Vec<HeaderMutation>,
+        headers: &[HeaderKV],
+    ) -> bool {
+        let mut stripped = false;
+        if headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("cookie"))
+        {
+            mutations.push(HeaderMutation {
+                name: "Cookie".to_string(),
+                value: None,
+            });
+            stripped = true;
+            self.stats.cookieblocked += 1;
+        }
+        if headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("referer"))
+        {
+            mutations.push(HeaderMutation {
+                name: "Referer".to_string(),
+                value: None,
+            });
+        }
+        stripped
+    }
+
+    #[inline(never)]
+    fn strip_received_cookieblock(
+        &mut self,
+        mutations: &mut Vec<HeaderMutation>,
+        headers: &[HeaderKV],
+    ) -> bool {
+        if headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+        {
+            mutations.push(HeaderMutation {
+                name: "Set-Cookie".to_string(),
+                value: None,
+            });
+            self.stats.cookieblocked += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn eval_before_send_headers(
         &mut self,
         url: &str,
@@ -863,13 +983,6 @@ impl ShieldEngine {
                 value: Some("1".to_string()),
             });
         }
-
-        let had_cookie = headers
-            .iter()
-            .any(|h| h.name.eq_ignore_ascii_case("cookie"));
-        let had_referer = headers
-            .iter()
-            .any(|h| h.name.eq_ignore_ascii_case("referer"));
 
         // 2. Heuristic cookie & If-None-Match (ETag) learner + cookieblock enforcement
         if let (Some(oh), Some(th)) = (extract_host(origin_url), extract_host(url)) {
@@ -922,20 +1035,7 @@ impl ShieldEngine {
                 // can be turned off separately via cookie_protection_enabled.
                 if state == TrackerState::Cookieblock && self.config.cookie_protection_enabled {
                     cookieblocked = true;
-                    if had_cookie {
-                        mutations.push(HeaderMutation {
-                            name: "Cookie".to_string(),
-                            value: None,
-                        });
-                        stripped_cookies = true;
-                        self.stats.cookieblocked += 1;
-                    }
-                    if had_referer {
-                        mutations.push(HeaderMutation {
-                            name: "Referer".to_string(),
-                            value: None,
-                        });
-                    }
+                    stripped_cookies = self.strip_send_cookieblock(&mut mutations, headers);
                 }
                 tr_state = Some(state);
             }
@@ -949,22 +1049,9 @@ impl ShieldEngine {
                 let state = self.learner.effective_state_at(&etld, now_ms);
                 if state == TrackerState::Cookieblock && self.config.cookie_protection_enabled {
                     cookieblocked = true;
+                    stripped_cookies = self.strip_send_cookieblock(&mut mutations, headers);
                     tp_dom = Some(etld);
                     tr_state = Some(state);
-                    if had_cookie {
-                        mutations.push(HeaderMutation {
-                            name: "Cookie".to_string(),
-                            value: None,
-                        });
-                        stripped_cookies = true;
-                        self.stats.cookieblocked += 1;
-                    }
-                    if had_referer {
-                        mutations.push(HeaderMutation {
-                            name: "Referer".to_string(),
-                            value: None,
-                        });
-                    }
                 } else if state != TrackerState::Allow && tr_state.is_none() {
                     tp_dom = Some(etld);
                     tr_state = Some(state);
@@ -1078,16 +1165,9 @@ impl ShieldEngine {
                 // can be turned off separately via cookie_protection_enabled.
                 if state == TrackerState::Cookieblock
                     && self.config.cookie_protection_enabled
-                    && headers
-                        .iter()
-                        .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+                    && self.strip_received_cookieblock(&mut mutations, headers)
                 {
-                    mutations.push(HeaderMutation {
-                        name: "Set-Cookie".to_string(),
-                        value: None,
-                    });
                     stripped_cookies = true;
-                    self.stats.cookieblocked += 1;
                 }
                 tr_state = Some(state);
             }
@@ -1100,16 +1180,9 @@ impl ShieldEngine {
                 let state = self.learner.effective_state_at(&etld, now_ms);
                 if state == TrackerState::Cookieblock
                     && self.config.cookie_protection_enabled
-                    && headers
-                        .iter()
-                        .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+                    && self.strip_received_cookieblock(&mut mutations, headers)
                 {
-                    mutations.push(HeaderMutation {
-                        name: "Set-Cookie".to_string(),
-                        value: None,
-                    });
                     stripped_cookies = true;
-                    self.stats.cookieblocked += 1;
                     tp_dom = Some(etld);
                     tr_state = Some(state);
                 } else if state != TrackerState::Allow && tr_state.is_none() {
@@ -2682,6 +2755,7 @@ mod tests {
 
         let upd = engine.handle(ShieldRequest::UpdateConfig {
             config: ShieldConfig::default(),
+            now_ms: 0,
         });
         let upd_stats = upd.stats.unwrap();
         assert_eq!(upd_stats.requests_evaluated, 1);
@@ -2991,12 +3065,6 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_str(&lower).unwrap();
         assert_eq!(v["before_request"]["redirect_url"], "https://example.com/b");
-
-        let alias = engine.handle_json(
-            r#"{"cmd":"on_before_request","url":"https://example.com/c?utm_source=x","is_main_frame":true,"http_method":"GET"}"#,
-        );
-        let v: serde_json::Value = serde_json::from_str(&alias).unwrap();
-        assert_eq!(v["before_request"]["redirect_url"], "https://example.com/c");
 
         let post = engine.handle_json(
             r#"{"cmd":"on_before_request","url":"https://example.com/d?utm_source=x","is_main_frame":true,"method":"POST"}"#,
@@ -3460,5 +3528,239 @@ mod tests {
         assert_eq!(off.stats.blocked_cname, 3);
         assert!(off.learner.domain_record("online-metrix.net").is_none());
         assert!(off.learner.domain_record("v1.test").is_none());
+    }
+
+    #[test]
+    fn cleaned_target_whatwg_guard_and_port_validation() {
+        for good in [
+            "https://example.com/",
+            "HTTPS://Example.com:8443/a?x=1",
+            "http://[2606:4700:4700::1111]/",
+            "http://[::ffff:127.0.0.1]/"
+                .replace("[::ffff:127.0.0.1]", "[2606:4700:4700::1111]")
+                .as_str(),
+            "http://8.8.8.8/",
+            "https://example.com./path",
+            "http://0x08080808/",
+        ] {
+            assert!(is_safe_cleaned_target(good), "expected safe: {good}");
+        }
+        for bad in [
+            "http://127.0.0.1:8080\\@example.com/",
+            "http://%31%32%37.0.0.1:8080/path",
+            "http://example.com@127.0.0.1/",
+            "http://127.0.0.1\\@example.com/",
+            "http://exa\\mple.com/",
+            "http://example.com\\@127.0.0.1/",
+            "ftp://example.com/",
+            "http:///path",
+            "https://",
+            "http://example.com:99999/",
+            "http://example.com:65536/",
+            "http://example.com:abc/",
+            "http://example.com:/",
+            "http://127.0.0.1:80:90/",
+            "http://[::1]:8080/",
+            "http://[not-an-ipv6]/",
+            "http://127.0.0.1./",
+            "http://169.254.169.254/latest",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://-bad.example/",
+            "http://%20bad.example/",
+        ] {
+            assert!(!is_safe_cleaned_target(bad), "expected unsafe: {bad}");
+        }
+
+        // Integration through google.com/url unwrapping.
+        let bad_urls = [
+            "https://www.google.com/url?q=http%3A%2F%2F127.0.0.1%3A8080%5C%40example.com%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F%2531%2532%2537.0.0.1%3A8080%2Fpct",
+            "https://www.google.com/url?q=http%3A%2F%2Fexample.com%40127.0.0.1%2F",
+            "https://www.google.com/url?q=http%3A%2F%2F127.0.0.1%5C%40example.com%2F",
+            "https://www.google.com/url?q=http%3A%2F%2Fexa%5Cmple.com%2F",
+            "https://www.google.com/url?q=HTTPS%3A%2F%2F127.0.0.1%2F",
+            "https://www.google.com/url?q=http%3A%2F%2Fexample.com%3A99999%2F",
+            "https://www.google.com/url?q=http%3A%2F%2Fexample.com%3Aabc%2F",
+        ];
+        for url in bad_urls {
+            let mut engine = ShieldEngine::new();
+            let resp = engine.handle(ShieldRequest::OnBeforeRequest {
+                url: url.to_string(),
+                origin_url: String::new(),
+                is_main_frame: true,
+                method: "GET".to_string(),
+                now_ms: 1,
+            });
+            let dec = resp.before_request.unwrap();
+            assert!(dec.cancel, "expected cancel: {url}");
+            assert_eq!(dec.reason.as_deref(), Some("unsafe_redirect"), "{url}");
+            assert!(dec.redirect_url.is_none(), "{url}");
+            assert_eq!(engine.stats.urls_cleaned, 0, "{url}");
+        }
+
+        // Safe unwrap still redirects cleaned, including uppercase scheme and valid port.
+        let mut engine = ShieldEngine::new();
+        let safe = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2F%3Futm_source%3Dx"
+                .to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            method: "GET".to_string(),
+            now_ms: 1,
+        });
+        let dec = safe.before_request.unwrap();
+        assert!(!dec.cancel);
+        assert_eq!(dec.redirect_url.as_deref(), Some("https://example.com/"));
+
+        let upper = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: "https://www.google.com/url?q=HTTPS%3A%2F%2Fexample.com%2F%3Futm_source%3Dx"
+                .to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            method: "GET".to_string(),
+            now_ms: 2,
+        });
+        let dec = upper.before_request.unwrap();
+        assert!(!dec.cancel);
+        assert_eq!(dec.redirect_url.as_deref(), Some("HTTPS://example.com/"));
+
+        let port = engine.handle(ShieldRequest::OnBeforeRequest {
+            url:
+                "https://www.google.com/url?q=https%3A%2F%2Fexample.com%3A8443%2F%3Futm_source%3Dx"
+                    .to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            method: "GET".to_string(),
+            now_ms: 3,
+        });
+        let dec = port.before_request.unwrap();
+        assert!(!dec.cancel);
+        assert_eq!(
+            dec.redirect_url.as_deref(),
+            Some("https://example.com:8443/")
+        );
+
+        // Direct main-frame uppercase scheme cleans now.
+        let direct = engine.handle(ShieldRequest::OnBeforeRequest {
+            url: "HTTPS://example.com/page?utm_source=x&keep=1".to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            method: "GET".to_string(),
+            now_ms: 4,
+        });
+        assert_eq!(
+            direct.before_request.unwrap().redirect_url.as_deref(),
+            Some("HTTPS://example.com/page?keep=1")
+        );
+    }
+
+    #[test]
+    fn stats_snapshot_at_prunes_expired_across_handlers_and_requests() {
+        let day = 86_400_000u64;
+        let expired_at = 1_000 + 31 * day;
+        let engine = || {
+            let mut e = ShieldEngine::new();
+            e.learner
+                .set_user_override("old.net", Some(TrackerState::Block), 1_000);
+            e
+        };
+
+        // Direct TTL-aware snapshot prunes the map.
+        let mut e = engine();
+        let stats = e.stats_snapshot_at(expired_at);
+        assert_eq!(stats.learned_trackers, 0);
+        assert!(e.learner.domain_record("old.net").is_none());
+
+        // UpdateConfig / ClearLearned / ResetStats / ExportState accept now_ms.
+        let mut e = engine();
+        let out = e.handle_json(&format!(
+            r#"{{"cmd":"update_config","config":{{}},"now_ms":{expired_at}}}"#
+        ));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["stats"]["learned_trackers"], 0);
+
+        let mut e = engine();
+        let out = e.handle_json(&format!(
+            r#"{{"cmd":"clear_learned","now_ms":{expired_at}}}"#
+        ));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["stats"]["learned_trackers"], 0);
+        assert!(e.learner.domain_record("old.net").is_none());
+
+        let mut e = engine();
+        let out = e.handle_json(&format!(r#"{{"cmd":"reset_stats","now_ms":{expired_at}}}"#));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["stats"]["learned_trackers"], 0);
+        assert_eq!(v["stats"]["requests_evaluated"], 0);
+
+        let mut e = engine();
+        let exp = e.handle(ShieldRequest::ExportState { now_ms: expired_at });
+        assert!(exp.snapshot.unwrap().domains.is_empty());
+        assert_eq!(exp.stats.unwrap().learned_trackers, 0);
+
+        // Request handlers also return TTL-pruned stats.
+        let mut e = engine();
+        let req = e.handle(ShieldRequest::OnBeforeRequest {
+            url: "https://example.com/page".to_string(),
+            origin_url: String::new(),
+            is_main_frame: true,
+            method: "GET".to_string(),
+            now_ms: expired_at,
+        });
+        let req_stats = req.stats.unwrap();
+        assert_eq!(req_stats.learned_trackers, 0);
+        assert_eq!(req_stats.requests_evaluated, 1);
+        assert!(e.learner.domain_record("old.net").is_none());
+
+        let mut e = engine();
+        let hdr = e.handle(ShieldRequest::OnBeforeSendHeaders {
+            url: "https://site.example/a".to_string(),
+            origin_url: "https://site.example/".to_string(),
+            is_main_frame: false,
+            headers: vec![],
+            now_ms: expired_at,
+        });
+        assert_eq!(hdr.stats.unwrap().learned_trackers, 0);
+
+        let mut e = engine();
+        let recv = e.handle(ShieldRequest::OnHeadersReceived {
+            url: "https://site.example/a".to_string(),
+            origin_url: "https://site.example/".to_string(),
+            is_main_frame: false,
+            headers: vec![],
+            now_ms: expired_at,
+        });
+        assert_eq!(recv.stats.unwrap().learned_trackers, 0);
+
+        let mut e = engine();
+        let dns = e.handle(ShieldRequest::OnDnsResolved {
+            url: "https://site.example/a".to_string(),
+            origin_url: "https://site.example/".to_string(),
+            is_main_frame: false,
+            resolved_ips: vec![],
+            cname: None,
+            now_ms: expired_at,
+        });
+        assert_eq!(dns.stats.unwrap().learned_trackers, 0);
+
+        // now_ms = 0 / omitted keeps records (no TTL pruning).
+        let mut e = engine();
+        let out = e.handle_json(r#"{"cmd":"update_config","config":{}}"#);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["stats"]["learned_trackers"], 1);
+        assert!(e.learner.domain_record("old.net").is_some());
+
+        let mut e = engine();
+        let out = e.handle_json(r#"{"cmd":"reset_stats"}"#);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["stats"]["learned_trackers"], 1);
+
+        let mut e = engine();
+        let out = e.handle_json(r#"{"cmd":"clear_learned"}"#);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        // Preserved Block override remains active and is counted live.
+        assert_eq!(v["stats"]["learned_trackers"], 1);
     }
 }
