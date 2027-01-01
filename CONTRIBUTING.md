@@ -42,7 +42,7 @@ python3 scripts/smoke-zen.py                     # headless Zen (or --browser fi
 python3 scripts/smoke-zen.py --browser firefox
 python3 scripts/e2e-zen.py --browser zen-browser
 python3 scripts/e2e-zen.py --browser firefox
-python3 scripts/e2e-zen.py --browser firefox --only url_clean   # subset filter
+python3 scripts/e2e-zen.py --browser firefox --only url-cleaning   # subset filter
 
 # Docs/visual assets
 npm run charts

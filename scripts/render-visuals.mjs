@@ -111,8 +111,8 @@ const shieldState = {
 const SHOTS = [
   { name: "shield-overview-light", scheme: "light" },
   { name: "shield-overview-dark", scheme: "dark" },
-  { name: "shield-settings-light", scheme: "light", click: "#tab-settings" },
-  { name: "shield-settings-dark", scheme: "dark", click: "#tab-settings" },
+  { name: "shield-settings-light", scheme: "light", click: "#tab-settings", scrollTo: "#settings-sites-heading" },
+  { name: "shield-settings-dark", scheme: "dark", click: "#tab-settings", scrollTo: "#settings-sites-heading" },
 ];
 
 const browser = await chromium.launch({
@@ -124,7 +124,7 @@ const browser = await chromium.launch({
 const errors = [];
 for (const shot of SHOTS) {
   const context = await browser.newContext({
-    viewport: { width: 360, height: 900 },
+    viewport: { width: 360, height: 600 },
     deviceScaleFactor: 2,
     colorScheme: shot.scheme,
   });
@@ -181,18 +181,24 @@ for (const shot of SHOTS) {
     await page.click(shot.click);
     await page.waitForTimeout(200);
   }
-  const box = await page.evaluate(() => {
-    const el = document.getElementById("app") || document.querySelector(".shell");
-    const r = el.getBoundingClientRect();
-    return { height: Math.ceil(r.height), width: Math.ceil(r.width) };
-  });
-  await page.setViewportSize({ width: 360, height: Math.max(box.height, 200) });
-  await page.waitForTimeout(80);
+  if (shot.scrollTo) {
+    await page.evaluate((selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return;
+      const sticky = document.querySelector(".header, header")?.getBoundingClientRect().height || 0;
+      const tabs = document.querySelector(".tabs, [role='tablist']")?.getBoundingClientRect().height || 0;
+      const top = el.getBoundingClientRect().top + window.scrollY - sticky - tabs - 12;
+      window.scrollTo(0, Math.max(0, top));
+    }, shot.scrollTo);
+    await page.waitForTimeout(120);
+  }
+  // The popup is constrained to a real 360x600 viewport with internal scroll;
+  // capture exactly what the user sees in the browser popup.
   await page.screenshot({
     path: path.join(ASSETS, `${shot.name}.png`),
-    clip: { x: 0, y: 0, width: 360, height: box.height },
+    clip: { x: 0, y: 0, width: 360, height: 600 },
   });
-  console.log(`rendered ${shot.name}.png (${360}x${box.height})`);
+  console.log(`rendered ${shot.name}.png (360x600)`);
   await context.close();
 }
 
@@ -233,10 +239,10 @@ const showcaseHtml = `<!doctype html><html><head><meta charset="utf-8"><style>
   <div class="wrap">
     <div class="kicker"><i></i> Zen Browser privacy &amp; security extension</div>
     <h1>Your privacy. <span>Every switch yours.</span></h1>
-    <p class="sub">A tiny Rust → WASM privacy engine behind a calm, accessible popup. Every tracker, URL, LAN/DNS and header control is its own switch — no telemetry, no native host, no hidden defaults.</p>
+    <p class="sub">A tiny Rust → WASM privacy engine behind a calm, accessible popup. Every tracker, URL, LAN/DNS and header control is its own switch, with Sites lists, settings export/import and privacy-safe diagnostics — no telemetry, no native host, no hidden defaults.</p>
     <div class="chips">
       <span class="chip">Rust → WASM core</span>
-      <span class="chip">Granular privacy controls</span>
+      <span class="chip">Sites lists · backup · diagnostics</span>
       <span class="chip">Local only · no telemetry</span>
     </div>
     <div class="row">
