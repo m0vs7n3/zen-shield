@@ -108,7 +108,7 @@ function makeState(over = {}) {
       },
     ],
     diagnostics: {
-      engine: "blood-browser-wasm",
+      engine: "zen-shield-wasm",
       wasmReady: true,
       schema: 3,
       learnedDomains: 4,
@@ -1334,7 +1334,7 @@ describe("zen-shield popup: v1.0 shell, sites, stats, domains, backup", () => {
     const diagText = h.$("diagnostics-output").value;
     assert.ok((h.clipboardCalls || []).includes(diagText), "diagnostics copied to clipboard");
     const diag = JSON.parse(diagText);
-    assert.equal(diag.diagnostics.engine, "blood-browser-wasm");
+    assert.equal(diag.diagnostics.engine, "zen-shield-wasm");
     assert.equal(diag.diagnostics.schema, 3);
     assert.equal(typeof diag.stats.blocked, "number");
     assert.equal(typeof diag.stats.learnedTrackers, "number");

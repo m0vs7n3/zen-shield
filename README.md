@@ -66,7 +66,7 @@ Settings are stored in `browser.storage.local` with schema validation and migrat
 
 ### Requirements
 
-- Zen Browser 1.28b (tested) or Firefox 115+ (ESR tested in CI)
+- Zen Browser 1.28b (tested) or Firefox 142+ / ESR (tested in CI)
 - From a clone: Rust stable with the `wasm32-unknown-unknown` target, Node.js ≥ 20.19, Python 3, Chromium for visual regeneration
 
 ### Build

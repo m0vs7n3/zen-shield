@@ -508,7 +508,7 @@ describe("zen-shield background: config, state and envelopes", () => {
     });
     assert.equal(typeof d.revision, "number", "revision is numeric");
     assert.ok(d.diagnostics && typeof d.diagnostics === "object", "diagnostics object present");
-    assert.equal(d.diagnostics.engine, "blood-browser-wasm");
+    assert.equal(d.diagnostics.engine, "zen-shield-wasm");
     assert.equal(d.diagnostics.wasmReady, true);
     assert.equal(d.diagnostics.schema, 3);
     assert.equal(d.diagnostics.statsSince, "session");

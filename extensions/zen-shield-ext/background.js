@@ -60,7 +60,7 @@ const MAX_SNAPSHOT_DOMAINS = 500;
 const MAX_SNAPSHOT_FIRST_PARTIES = 100;
 const TRACKER_STATES = ["allow", "cookieblock", "block"];
 const TRACKER_STATE_SET = new Set(TRACKER_STATES);
-const ENGINE_NAME = "blood-browser-wasm";
+const ENGINE_NAME = "zen-shield-wasm";
 const PAGE_WIPE_CODE = `(function () {
   try { globalThis.localStorage.clear(); } catch (_e) {}
   try { globalThis.sessionStorage.clear(); } catch (_e) {}

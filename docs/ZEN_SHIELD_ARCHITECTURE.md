@@ -106,7 +106,7 @@ JSON envelope in/out over `shield_call`:
 
 ## Manifest, CSP and permissions
 
-- Manifest v1.0.0, MV2, Gecko id `zen-shield@neonbrowser.org`, `strict_min_version` 115.0, background scripts `wasm_bridge.js` + `background.js`.
+- Manifest v1.0.0, MV2, Gecko id `zen-shield@neonbrowser.org`, `strict_min_version` 142.0, background scripts `wasm_bridge.js` + `background.js`.
 - CSP: `"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"`. The popup has no inline scripts/styles or remote assets.
 - `browser_specific_settings.gecko.data_collection_permissions.required = ["none"]`.
 - Permissions: `webRequest`, `webRequestBlocking`, `dns`, `tabs` (current tab URL/host, open-tab lookup for wipe/burn, reload), `storage`, `browsingData`, `clipboardWrite` (Copy diagnostics and context-menu copy), `contextMenus`, `<all_urls>` (WebRequest filtering). No `notifications`, `nativeMessaging`, `experiment_apis`, or content scripts.

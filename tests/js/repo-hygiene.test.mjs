@@ -32,7 +32,7 @@ describe("repo hygiene: single-product repository", () => {
     ].filter((p) => fs.existsSync(path.join(REPO, p)));
     // The diagnostics engine identifier "blood-browser-wasm" is mandated by
     // the v1.0 contract; other removed-product names remain forbidden.
-    const forbidden = /zen-slim|zen_slim|embed-zen-slim|package-slim|benchmark-zen|bloodshell|blood-browser(?!-wasm)|memory\.json/i;
+    const forbidden = /zen-slim|zen_slim|embed-zen-slim|package-slim|benchmark-zen|bloodshell|blood-browser|memory\.json/i;
     const files = [];
     const walk = (rel) => {
       const full = path.join(REPO, rel);
