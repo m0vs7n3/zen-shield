@@ -16,9 +16,12 @@
           <i class="dot" aria-hidden="true"></i>
           <span id="status-text">Starting…</span>
         </span>
-        <button id="clear-cache-btn" type="button" class="icon-btn" aria-label="Clear cache &amp; reload" title="Clear cache &amp; reload" data-fk="clear-cache">
+        <button id="clear-cache-btn" type="button" class="icon-btn" aria-label="Clear cache and reload tab" title="Clear cache and reload tab" data-fk="clear-cache">
           <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-            <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>
+            <path d="M20 11a8 8 0 0 0-14.9-4L3 9"/>
+            <path d="M3 4v5h5"/>
+            <path d="M4 13a8 8 0 0 0 14.9 4L21 15"/>
+            <path d="M21 20v-5h-5"/>
           </svg>
         </button>
       </div>
@@ -30,7 +33,7 @@
 
     <div id="error-banner" class="banner-error" role="alert" hidden>
       <div class="banner-row">
-        <span class="banner-text">Protection unavailable — </span>
+        <span class="banner-text">Protection unavailable —</span>
         <button id="retry-btn" type="button" class="btn btn-small" data-fk="retry">Retry</button>
       </div>
       <details id="error-details" class="drawer">
@@ -59,7 +62,9 @@
         </button>
       </div>
 
-      <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+      <p id="unavailable-note" class="unavailable-note" hidden>Protection is unavailable. Retry above to change settings.</p>
+
+      <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
         <section class="card site-card" aria-labelledby="site-heading">
           <div class="site-head">
             <div class="site-title-wrap">
@@ -68,59 +73,83 @@
             </div>
             <span id="site-paused-badge" class="tag tag-warn" hidden>Paused</span>
           </div>
-          <p id="site-note" class="site-note" hidden>Site controls unavailable</p>
+          <p id="site-note" class="site-note" hidden>Open a website to pause protection or clear site data.</p>
           <div class="site-actions">
             <button id="pause-btn" type="button" class="btn btn-primary" data-fk="site-pause">Pause on this site</button>
-            <button id="wipe-btn" type="button" class="btn btn-danger" data-fk="site-wipe">Clear site data</button>
+            <button id="wipe-btn" type="button" class="btn btn-subtle" data-fk="site-wipe">Clear site data</button>
           </div>
           <div id="wipe-confirm" class="confirm-box" hidden>
             <p id="wipe-confirm-text" class="confirm-text"></p>
             <div class="confirm-actions">
               <button id="wipe-cancel-btn" type="button" class="btn btn-secondary" data-fk="wipe-cancel">Cancel</button>
-              <button id="wipe-confirm-btn" type="button" class="btn btn-danger" data-fk="wipe-confirm">Clear data</button>
+              <button id="wipe-confirm-btn" type="button" class="btn btn-danger" data-fk="wipe-confirm">Clear cookies &amp; storage</button>
             </div>
           </div>
-          <label id="site-burn-row" class="toggle-row site-burn">
+          <div id="site-burn-row" class="toggle-row site-burn">
             <span class="toggle-text">
-              <span class="toggle-label">Burn on close</span>
-              <span class="toggle-hint">Clear this site's data when its last tab closes</span>
+              <label class="toggle-label" for="burn-toggle">Burn on close</label>
+              <span class="toggle-hint" id="hint-burn">Clear cookies and local storage when the last tab for this site closes</span>
             </span>
-            <input id="burn-toggle" class="toggle" type="checkbox" data-fk="site-burn" />
-            <span class="track" aria-hidden="true"></span>
-          </label>
-        </section>
-
-        <section class="stats" aria-label="Protection stats">
-          <div class="stat">
-            <span class="stat-label">Blocked</span>
-            <strong class="stat-value" id="stat-blocked">0</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Cookie-blocked</span>
-            <strong class="stat-value" id="stat-cookieblocked">0</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">URLs cleaned</span>
-            <strong class="stat-value" id="stat-urls">0</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Learned trackers</span>
-            <strong class="stat-value" id="stat-learned">0</strong>
+            <input id="burn-toggle" class="toggle" type="checkbox" data-fk="site-burn" aria-describedby="hint-burn" />
+            <label class="track-hit" for="burn-toggle"><span class="track" aria-hidden="true"></span></label>
           </div>
         </section>
 
-        <details id="domain-drawer" class="card drawer-card" open>
-          <summary class="drawer-summary">
-            <span class="summary-inner">
-              <span class="section-title">Domain rules</span>
-              <span id="domain-count" class="count-badge">0</span>
-            </span>
-          </summary>
+        <section class="card stats-card" aria-labelledby="stats-heading">
+          <div class="stats-head">
+            <h2 id="stats-heading" class="section-title">Protection stats</h2>
+            <span id="stats-caption" class="stats-caption">This session</span>
+          </div>
+          <div class="stats-grid">
+            <div class="stat">
+              <span class="stat-label">Blocked</span>
+              <strong class="stat-value" id="stat-blocked">0</strong>
+            </div>
+            <div class="stat">
+              <span class="stat-label">Cookie-blocked</span>
+              <strong class="stat-value" id="stat-cookieblocked">0</strong>
+            </div>
+            <div class="stat">
+              <span class="stat-label">URLs cleaned</span>
+              <strong class="stat-value" id="stat-urls">0</strong>
+            </div>
+            <div class="stat">
+              <span class="stat-label">Learned trackers</span>
+              <strong class="stat-value" id="stat-learned">0</strong>
+            </div>
+          </div>
+          <div class="stats-actions">
+            <button id="reset-stats-btn" type="button" class="btn btn-secondary btn-small" data-fk="reset-stats">Reset stats</button>
+            <button id="reset-learned-btn" type="button" class="btn btn-secondary btn-small" data-fk="reset-learned">Reset learned</button>
+          </div>
+          <div id="reset-learned-confirm" class="confirm-box" hidden>
+            <p id="reset-learned-text" class="confirm-text">Clear learned trackers? Learned tracker data is cleared. Your manual domain rules are kept.</p>
+            <div class="confirm-actions">
+              <button id="reset-learned-cancel-btn" type="button" class="btn btn-secondary btn-small" data-fk="reset-learned-cancel">Cancel</button>
+              <button id="reset-learned-confirm-btn" type="button" class="btn btn-danger btn-small" data-fk="reset-learned-confirm">Confirm</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="domain-drawer" class="card domain-card" aria-labelledby="domain-heading">
+          <div class="domain-head">
+            <h2 id="domain-heading" class="section-title">Domain rules</h2>
+            <span id="domain-count" class="count-badge" aria-label="Domain count">0</span>
+          </div>
+          <div class="domain-tools">
+            <label class="sr-only" for="domain-search">Search domains</label>
+            <input id="domain-search" class="search-input" type="search" placeholder="Search domains" aria-label="Search domains" autocomplete="off" spellcheck="false" data-fk="domain-search" />
+            <div id="domain-filters" class="filter-chips" role="group" aria-label="Filter domains">
+              <button id="filter-all" type="button" class="chip" aria-pressed="true" data-filter="all" data-fk="filter:all">All</button>
+              <button id="filter-manual" type="button" class="chip" aria-pressed="false" data-filter="manual" data-fk="filter:manual">Manual</button>
+              <button id="filter-blocked" type="button" class="chip" aria-pressed="false" data-filter="blocked" data-fk="filter:blocked">Blocked</button>
+            </div>
+          </div>
           <ul id="domain-list" class="domain-list"></ul>
-        </details>
+        </section>
       </div>
 
-      <div id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" tabindex="0" hidden>
         <section class="card settings-card" aria-labelledby="settings-protection-heading">
           <h2 id="settings-protection-heading" class="group-title">
             <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
@@ -129,14 +158,14 @@
             Protection
           </h2>
           <div class="toggle-list">
-            <label class="toggle-row toggle-master">
+            <div class="toggle-row toggle-master">
               <span class="toggle-text">
-                <span class="toggle-label">Protection enabled</span>
+                <label class="toggle-label" for="toggle-enabled">Protection enabled</label>
                 <span class="toggle-hint" id="hint-enabled">Master switch for all protections</span>
               </span>
               <input id="toggle-enabled" class="toggle" type="checkbox" data-config-key="enabled" data-fk="toggle:enabled" aria-describedby="hint-enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <p id="note-protection" class="group-note" hidden>Protection is off. Other settings are locked until you turn it back on.</p>
         </section>
@@ -150,32 +179,32 @@
             URL cleaning
           </h2>
           <div class="toggle-list">
-            <label class="toggle-row toggle-master">
+            <div class="toggle-row toggle-master">
               <span class="toggle-text">
-                <span class="toggle-label">Clean URLs</span>
+                <label class="toggle-label" for="toggle-url_cleaner_enabled">Clean URLs</label>
                 <span class="toggle-hint" id="hint-url_cleaner_enabled">Strip tracking parameters and unwrap redirect links</span>
               </span>
               <input id="toggle-url_cleaner_enabled" class="toggle" type="checkbox" data-config-key="url_cleaner_enabled" data-fk="toggle:url_cleaner_enabled" aria-describedby="hint-url_cleaner_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-url_cleaner_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <div class="sub-options">
-            <label class="toggle-row">
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Strip tracking parameters</span>
+                <label class="toggle-label" for="toggle-url_strip_params">Strip tracking parameters</label>
                 <span class="toggle-hint" id="hint-url_strip_params">Remove known tracking and referral parameters</span>
               </span>
               <input id="toggle-url_strip_params" class="toggle" type="checkbox" data-config-key="url_strip_params" data-fk="toggle:url_strip_params" aria-describedby="hint-url_strip_params" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-url_strip_params"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Unwrap redirect links</span>
+                <label class="toggle-label" for="toggle-url_unwrap_redirects">Unwrap redirect links</label>
                 <span class="toggle-hint" id="hint-url_unwrap_redirects">Go straight to the destination of redirectors</span>
               </span>
               <input id="toggle-url_unwrap_redirects" class="toggle" type="checkbox" data-config-key="url_unwrap_redirects" data-fk="toggle:url_unwrap_redirects" aria-describedby="hint-url_unwrap_redirects" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-url_unwrap_redirects"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <p id="note-url" class="group-note" hidden></p>
         </section>
@@ -189,53 +218,53 @@
             Tracker blocking
           </h2>
           <div class="toggle-list">
-            <label class="toggle-row toggle-master">
+            <div class="toggle-row toggle-master">
               <span class="toggle-text">
-                <span class="toggle-label">Learn new trackers</span>
+                <label class="toggle-label" for="toggle-heuristic_enabled">Learn new trackers</label>
                 <span class="toggle-hint" id="hint-heuristic_enabled">Adaptive learner for cookies, query IDs, ETags and CNAME cloaks</span>
               </span>
               <input id="toggle-heuristic_enabled" class="toggle" type="checkbox" data-config-key="heuristic_enabled" data-fk="toggle:heuristic_enabled" aria-describedby="hint-heuristic_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-heuristic_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <div class="sub-options">
-            <label class="toggle-row">
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Cookies &amp; Set-Cookie</span>
+                <label class="toggle-label" for="toggle-heuristic_learn_cookies">Cookies &amp; Set-Cookie</label>
                 <span class="toggle-hint" id="hint-heuristic_learn_cookies">Learn from cookie values and Set-Cookie headers</span>
               </span>
               <input id="toggle-heuristic_learn_cookies" class="toggle" type="checkbox" data-config-key="heuristic_learn_cookies" data-fk="toggle:heuristic_learn_cookies" aria-describedby="hint-heuristic_learn_cookies" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-heuristic_learn_cookies"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Query IDs</span>
+                <label class="toggle-label" for="toggle-heuristic_learn_query_ids">Query IDs</label>
                 <span class="toggle-hint" id="hint-heuristic_learn_query_ids">Learn high-entropy tracking IDs in query strings</span>
               </span>
               <input id="toggle-heuristic_learn_query_ids" class="toggle" type="checkbox" data-config-key="heuristic_learn_query_ids" data-fk="toggle:heuristic_learn_query_ids" aria-describedby="hint-heuristic_learn_query_ids" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-heuristic_learn_query_ids"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">ETag re-identification</span>
+                <label class="toggle-label" for="toggle-heuristic_learn_etags">ETag re-identification</label>
                 <span class="toggle-hint" id="hint-heuristic_learn_etags">Learn tracking ETags from requests and responses</span>
               </span>
               <input id="toggle-heuristic_learn_etags" class="toggle" type="checkbox" data-config-key="heuristic_learn_etags" data-fk="toggle:heuristic_learn_etags" aria-describedby="hint-heuristic_learn_etags" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-heuristic_learn_etags"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">CNAME cloaking</span>
-                <span class="toggle-hint" id="hint-heuristic_learn_cname">Learn first-party subdomains that resolve to trackers</span>
+                <label class="toggle-label" for="toggle-heuristic_learn_cname">Learn from detected CNAME cloaking</label>
+                <span class="toggle-hint" id="hint-heuristic_learn_cname">Curated known CNAME cloak suffixes</span>
               </span>
               <input id="toggle-heuristic_learn_cname" class="toggle" type="checkbox" data-config-key="heuristic_learn_cname" data-fk="toggle:heuristic_learn_cname" aria-describedby="hint-heuristic_learn_cname" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-heuristic_learn_cname"><span class="track" aria-hidden="true"></span></label>
+            </div>
             <div class="field-row">
-              <label class="field-label" for="select-tracking_threshold">
-                <span class="field-label-text">Promote after N sites</span>
+              <div class="field-text">
+                <label class="field-label-text" for="select-tracking_threshold">Promote after N sites</label>
                 <span class="field-hint" id="hint-tracking_threshold">First-party sites seen before upgrading a domain</span>
-              </label>
+              </div>
               <select id="select-tracking_threshold" class="field-control field-select" data-config-key="tracking_threshold" data-fk="config:tracking_threshold" aria-describedby="hint-tracking_threshold">
                 <option value="2">2 sites</option>
                 <option value="3">3 sites</option>
@@ -247,22 +276,22 @@
           <p id="note-tracker" class="group-note" hidden></p>
           <hr class="group-divider" />
           <div class="toggle-list">
-            <label class="toggle-row">
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Strictly block learned trackers</span>
+                <label class="toggle-label" for="toggle-strict_block_learned">Strictly block learned trackers</label>
                 <span class="toggle-hint" id="hint-strict_block_learned">Block instead of cookie-blocking on promotion</span>
               </span>
               <input id="toggle-strict_block_learned" class="toggle" type="checkbox" data-config-key="strict_block_learned" data-fk="toggle:strict_block_learned" aria-describedby="hint-strict_block_learned" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-strict_block_learned"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Block cookies for cookie-blocked domains</span>
+                <label class="toggle-label" for="toggle-cookie_protection_enabled">Block cookies for cookie-blocked domains</label>
                 <span class="toggle-hint" id="hint-cookie_protection_enabled">Enforce cookie, Set-Cookie and referrer stripping</span>
               </span>
               <input id="toggle-cookie_protection_enabled" class="toggle" type="checkbox" data-config-key="cookie_protection_enabled" data-fk="toggle:cookie_protection_enabled" aria-describedby="hint-cookie_protection_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-cookie_protection_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
         </section>
 
@@ -275,45 +304,45 @@
             LAN &amp; DNS guard
           </h2>
           <div class="toggle-list">
-            <label class="toggle-row toggle-master">
+            <div class="toggle-row toggle-master">
               <span class="toggle-text">
-                <span class="toggle-label">LAN &amp; DNS guard</span>
+                <label class="toggle-label" for="toggle-lan_guard_enabled">LAN &amp; DNS guard</label>
                 <span class="toggle-hint" id="hint-lan_guard_enabled">Block private networks, DNS rebinding and CNAME cloaking</span>
               </span>
               <input id="toggle-lan_guard_enabled" class="toggle" type="checkbox" data-config-key="lan_guard_enabled" data-fk="toggle:lan_guard_enabled" aria-describedby="hint-lan_guard_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-lan_guard_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <div class="sub-options">
-            <label class="toggle-row">
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Block private IP addresses</span>
+                <label class="toggle-label" for="toggle-lan_block_private_ips">Block private IP addresses</label>
                 <span class="toggle-hint" id="hint-lan_block_private_ips">Stop requests to local and private network addresses</span>
               </span>
               <input id="toggle-lan_block_private_ips" class="toggle" type="checkbox" data-config-key="lan_block_private_ips" data-fk="toggle:lan_block_private_ips" aria-describedby="hint-lan_block_private_ips" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-lan_block_private_ips"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Block DNS rebinding</span>
+                <label class="toggle-label" for="toggle-lan_block_dns_rebinding">Block DNS rebinding</label>
                 <span class="toggle-hint" id="hint-lan_block_dns_rebinding">Stop public names that resolve to private addresses</span>
               </span>
               <input id="toggle-lan_block_dns_rebinding" class="toggle" type="checkbox" data-config-key="lan_block_dns_rebinding" data-fk="toggle:lan_block_dns_rebinding" aria-describedby="hint-lan_block_dns_rebinding" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-lan_block_dns_rebinding"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Block CNAME cloaking</span>
+                <label class="toggle-label" for="toggle-lan_block_cname_cloaking">Block CNAME cloaking</label>
                 <span class="toggle-hint" id="hint-lan_block_cname_cloaking">Block first-party subdomains that alias known trackers</span>
               </span>
               <input id="toggle-lan_block_cname_cloaking" class="toggle" type="checkbox" data-config-key="lan_block_cname_cloaking" data-fk="toggle:lan_block_cname_cloaking" aria-describedby="hint-lan_block_cname_cloaking" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-lan_block_cname_cloaking"><span class="track" aria-hidden="true"></span></label>
+            </div>
             <div class="field-row">
-              <label class="field-label" for="input-dns_timeout_ms">
-                <span class="field-label-text">DNS lookup wait (ms)</span>
+              <div class="field-text">
+                <label class="field-label-text" for="input-dns_timeout_ms">DNS lookup wait (ms)</label>
                 <span class="field-hint" id="hint-dns_timeout_ms">How long to wait for DNS checks (10–250)</span>
-              </label>
+              </div>
               <input id="input-dns_timeout_ms" class="field-control field-number" type="number" min="10" max="250" step="5" value="25" inputmode="numeric" data-config-key="dns_timeout_ms" data-fk="config:dns_timeout_ms" aria-describedby="hint-dns_timeout_ms" />
             </div>
           </div>
@@ -329,24 +358,92 @@
             Headers
           </h2>
           <div class="toggle-list">
-            <label class="toggle-row">
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Send Global Privacy Control</span>
+                <label class="toggle-label" for="toggle-gpc_enabled">Send Global Privacy Control</label>
                 <span class="toggle-hint" id="hint-gpc_enabled">Send Sec-GPC: 1 with requests</span>
               </span>
               <input id="toggle-gpc_enabled" class="toggle" type="checkbox" data-config-key="gpc_enabled" data-fk="toggle:gpc_enabled" aria-describedby="hint-gpc_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
-            <label class="toggle-row">
+              <label class="track-hit" for="toggle-gpc_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
+            <div class="toggle-row">
               <span class="toggle-text">
-                <span class="toggle-label">Trim cross-origin referrer</span>
+                <label class="toggle-label" for="toggle-referer_trim_enabled">Trim cross-origin referrer</label>
                 <span class="toggle-hint" id="hint-referer_trim_enabled">Send only the origin to other sites</span>
               </span>
               <input id="toggle-referer_trim_enabled" class="toggle" type="checkbox" data-config-key="referer_trim_enabled" data-fk="toggle:referer_trim_enabled" aria-describedby="hint-referer_trim_enabled" />
-              <span class="track" aria-hidden="true"></span>
-            </label>
+              <label class="track-hit" for="toggle-referer_trim_enabled"><span class="track" aria-hidden="true"></span></label>
+            </div>
           </div>
           <p id="note-headers" class="group-note" hidden></p>
+        </section>
+
+        <section class="card settings-card" aria-labelledby="settings-sites-heading">
+          <h2 id="settings-sites-heading" class="group-title">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>
+            </svg>
+            Sites
+          </h2>
+          <p id="hint-sites" class="card-hint">Paused sites skip all filtering, including subdomains. Burn-on-close sites clear cookies and local storage when the last matching tab closes.</p>
+          <div class="site-list-group">
+            <h3 class="subheading">Paused sites</h3>
+            <ul id="paused-site-list" class="site-list"></ul>
+            <div class="site-add">
+              <label class="sr-only" for="paused-site-input">Add paused site</label>
+              <input id="paused-site-input" class="text-input" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" aria-describedby="hint-sites paused-site-error" data-fk="paused-site-input" />
+              <button id="add-paused-btn" type="button" class="btn btn-secondary btn-small" data-fk="add-paused">Add</button>
+            </div>
+            <p id="paused-site-error" class="inline-error" role="alert" hidden></p>
+          </div>
+          <hr class="group-divider" />
+          <div class="site-list-group">
+            <h3 class="subheading">Burn on close</h3>
+            <ul id="burn-site-list" class="site-list"></ul>
+            <div class="site-add">
+              <label class="sr-only" for="burn-site-input">Add burn-on-close site</label>
+              <input id="burn-site-input" class="text-input" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" aria-describedby="hint-sites burn-site-error" data-fk="burn-site-input" />
+              <button id="add-burn-btn" type="button" class="btn btn-secondary btn-small" data-fk="add-burn">Add</button>
+            </div>
+            <p id="burn-site-error" class="inline-error" role="alert" hidden></p>
+          </div>
+        </section>
+
+        <section class="card settings-card" aria-labelledby="settings-backup-heading">
+          <h2 id="settings-backup-heading" class="group-title">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+              <path d="M12 3v12"/>
+              <path d="m7 10 5 5 5-5"/>
+              <path d="M4 19h16"/>
+            </svg>
+            Backup &amp; diagnostics
+          </h2>
+          <p id="hint-backup" class="card-hint">Backups include settings only. Learned trackers are kept when you import a backup.</p>
+          <div class="backup-actions">
+            <button id="export-settings-btn" type="button" class="btn btn-secondary" data-fk="export-settings">Export settings</button>
+            <button id="copy-diagnostics-btn" type="button" class="btn btn-secondary" data-fk="copy-diagnostics">Copy diagnostics</button>
+          </div>
+          <div id="export-result" class="result-block" hidden>
+            <label class="field-label-text" for="export-output">Exported settings JSON</label>
+            <textarea id="export-output" class="json-area" rows="6" readonly spellcheck="false" aria-label="Exported settings JSON"></textarea>
+            <div class="button-row">
+              <button id="copy-json-btn" type="button" class="btn btn-secondary btn-small" data-fk="copy-json">Copy JSON</button>
+            </div>
+          </div>
+          <div id="diagnostics-result" class="result-block" hidden>
+            <label class="field-label-text" for="diagnostics-output">Diagnostics JSON</label>
+            <textarea id="diagnostics-output" class="json-area" rows="6" readonly spellcheck="false" aria-label="Diagnostics JSON"></textarea>
+          </div>
+          <hr class="group-divider" />
+          <div class="import-block">
+            <label class="field-label-text" for="import-input">Import settings</label>
+            <p id="hint-import" class="card-hint">Paste a settings backup JSON. Only settings are restored.</p>
+            <textarea id="import-input" class="json-area" rows="4" placeholder="Paste settings backup JSON" spellcheck="false" aria-describedby="hint-import" aria-label="Backup JSON" data-fk="import-input"></textarea>
+            <div class="button-row">
+              <button id="apply-import-btn" type="button" class="btn btn-secondary" data-fk="apply-import">Apply backup</button>
+            </div>
+          </div>
         </section>
 
         <section class="card settings-card" aria-labelledby="settings-reset-heading">
@@ -357,12 +454,12 @@
             </svg>
             Reset
           </h2>
-          <p class="settings-description">Restore every setting to its default. Paused sites and burn lists are cleared.</p>
+          <p class="settings-description">Resets settings, paused sites, and burn lists. Learned trackers are kept.</p>
           <div class="reset-row">
             <button id="reset-config-btn" type="button" class="btn btn-outline-danger" data-fk="reset-config">Reset all settings</button>
           </div>
           <div id="reset-confirm" class="confirm-box" hidden>
-            <p id="reset-confirm-text" class="confirm-text">Reset all settings to defaults? Paused sites and burn lists will be cleared.</p>
+            <p id="reset-confirm-text" class="confirm-text">Reset all settings? Resets settings, paused sites, and burn lists. Learned trackers are kept.</p>
             <div class="confirm-actions">
               <button id="reset-cancel-btn" type="button" class="btn btn-secondary" data-fk="reset-cancel">Cancel</button>
               <button id="reset-confirm-btn" type="button" class="btn btn-danger" data-fk="reset-confirm">Reset to defaults</button>
