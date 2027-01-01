@@ -598,6 +598,7 @@ function beginInit() {
   (async () => {
     try {
       await configLoadedPromise;
+      if (gen !== initAttempt || closed) return;
       const exportsAvailable = await initShieldWasm();
       if (gen !== initAttempt || closed) return;
       if (!exportsAvailable) {
@@ -688,9 +689,16 @@ function sanitizeDiagError(value) {
   if (value == null) return null;
   let text = String(value);
   const colon = text.indexOf(":");
-  if (colon > 0) text = text.slice(0, colon);
-  if (!text || /[./\\\s]/.test(text)) return "error";
-  if (text.length > 64) text = text.slice(0, 64);
+  if (colon > 0 && /^[a-z0-9_]+$/i.test(text.slice(0, colon))) {
+    text = text.slice(0, colon);
+  }
+  text = text
+    .replace(/\bhttps?:\/\/\S+/gi, "[redacted]")
+    .replace(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b/gi, "[redacted]")
+    .replace(/\/\S+/g, "[redacted]")
+    .trim();
+  if (!text) return "error";
+  if (text.length > 96) text = text.slice(0, 96);
   return text;
 }
 
@@ -1408,16 +1416,22 @@ async function wipeSiteData(host) {
     }
   }
   const hosts = Array.from(hostSet);
-  await browser.browsingData.remove(
-    { hostnames: hosts },
-    {
-      cookies: true,
-      localStorage: true,
-      indexedDB: true,
-      serviceWorkers: true,
-    }
-  );
+  let browseError = null;
+  try {
+    await browser.browsingData.remove(
+      { hostnames: hosts },
+      {
+        cookies: true,
+        localStorage: true,
+        indexedDB: true,
+        serviceWorkers: true,
+      }
+    );
+  } catch (err) {
+    browseError = err;
+  }
   const results = await clearTabPageData(tabIds);
+  if (browseError) throw browseError;
   return { hosts, results };
 }
 
@@ -1674,7 +1688,7 @@ function handleExportSettings() {
     const backup = {
       schema: BACKUP_SCHEMA,
       config: publicConfig(),
-      exportedAt: new Date().toISOString(),
+      exportedAt: new Date(Date.now()).toISOString(),
     };
     return okEnvelope({ backup, json: JSON.stringify(backup) });
   });
@@ -1839,7 +1853,7 @@ function handleSiteAction(msg) {
     return enqueueMutation(async () => {
       try {
         await clearCacheAndReload();
-        return okEnvelope({ ok: true });
+        return okEnvelope({ ok: true, revision });
       } catch (err) {
         return errorEnvelope(
           "clear_failed",
@@ -1856,7 +1870,12 @@ function handleSiteAction(msg) {
     return enqueueMutation(async () => {
       try {
         const result = await wipeSiteData(host);
-        return okEnvelope({ ok: true, hosts: result.hosts.length, results: result.results });
+        return okEnvelope({
+          ok: true,
+          hosts: result.hosts.length,
+          results: result.results,
+          revision,
+        });
       } catch (err) {
         return errorEnvelope(
           "wipe_failed",
@@ -1903,6 +1922,23 @@ function handleSiteAction(msg) {
 }
 
 async function handleRetry() {
+  if (wasmReady) {
+    // Re-init the live engine in place: keep learner and session stats, never
+    // replace it with a fresh zero-stat instance.
+    const res = shieldCallSync({
+      cmd: "init",
+      config: coreConfig(),
+      snapshot: null,
+      now_ms: Date.now(),
+    });
+    if (res && res.ok === true) {
+      wasmError = null;
+      updateLastStats(res.stats);
+      return buildState();
+    }
+    wasmReady = false;
+    wasmError = res && res.error ? String(res.error) : "init_failed";
+  }
   resetBridgeGeneration();
   initPromise = beginInit();
   await initPromise;
