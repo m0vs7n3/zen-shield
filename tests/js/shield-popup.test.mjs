@@ -1351,3 +1351,86 @@ describe("zen-shield popup: v1.0 shell, sites, stats, domains, backup", () => {
     assert.equal(h.errors.length, 0);
   });
 });
+
+describe("zen-shield popup: Wave 3 diagnostics sanitization", () => {
+  test("copy diagnostics sanitizes raw errors, hosts, domains and URLs", async () => {
+    const rawError =
+      "TypeError: secret failure fetching https://secret.example/path?token=abc from host secret.test (127.0.0.1)";
+    const state = makeState({
+      ready: false,
+      error: rawError,
+      host: "secret.test",
+      stats: { blocked: 5, cookieblocked: 2, urlsCleaned: 1, learnedTrackers: 1 },
+      domains: [
+        {
+          domain: "secret-tracker.test",
+          state: "auto",
+          effectiveState: "cookieblock",
+          seenSites: 4,
+          signals: { query_id_entropy: true },
+        },
+      ],
+      diagnostics: {
+        engine: "zen-shield-wasm",
+        wasmReady: false,
+        schema: 3,
+        learnedDomains: 1,
+        statsSince: "session",
+        lastError: rawError,
+      },
+    });
+    const { h } = await withPopup({ state });
+    const helperJson = h.eval(
+      "globalThis.__zenShieldPopup.buildDiagnosticsJson(globalThis.__zenShieldPopup.getState())"
+    );
+    assert.equal(typeof helperJson, "string");
+    assert.ok(helperJson.includes("{"), "helper returns JSON");
+    const diag = JSON.parse(helperJson);
+    assert.equal(diag.ready, false);
+    assert.equal(diag.errorPresent, true);
+    assert.ok(diag.error === null || /^[a-z][a-z0-9_]*$/.test(diag.error),
+      `error must be null or safe token: ${diag.error}`);
+    assert.ok(diag.diagnostics.lastError === null || /^[a-z][a-z0-9_]*$/.test(diag.diagnostics.lastError),
+      `lastError must be sanitized: ${diag.diagnostics.lastError}`);
+    assert.deepEqual(diag.stats, { blocked: 5, cookieblocked: 2, urlsCleaned: 1, learnedTrackers: 1 });
+    assert.equal(diag.diagnostics.engine, "zen-shield-wasm");
+    for (const leak of [
+      "TypeError",
+      "secret failure",
+      "secret.example",
+      "token=abc",
+      "secret.test",
+      "secret-tracker.test",
+      "127.0.0.1",
+      "http://",
+      "https://",
+      "/path",
+    ]) {
+      assert.ok(!helperJson.includes(leak), `diagnostics helper leaked: ${leak}`);
+    }
+
+    // UI copy diagnostics uses the sanitized JSON and clipboard gets no leaks.
+    assert.equal(h.$("copy-diagnostics-btn").disabled, false);
+    h.click(h.$("copy-diagnostics-btn"));
+    await h.flush();
+    await h.flush();
+    assert.equal(h.$("diagnostics-result").hidden, false);
+    const uiText = h.$("diagnostics-output").value;
+    const uiDiag = JSON.parse(uiText);
+    assert.deepEqual(uiDiag, diag, "UI diagnostics matches sanitized helper output");
+    assert.ok((h.clipboardCalls || []).includes(uiText), "sanitized diagnostics copied");
+
+    // A safe known error token is preserved (not over-redacted to null).
+    const safeJson = h.eval(
+      "globalThis.__zenShieldPopup.buildDiagnosticsJson(" +
+        JSON.stringify(makeState({ ready: false, error: "init_failed" })) +
+        ")"
+    );
+    const safeDiag = JSON.parse(safeJson);
+    assert.equal(safeDiag.ready, false);
+    assert.equal(safeDiag.errorPresent, true);
+    assert.equal(safeDiag.error, "init_failed");
+    assert.equal(safeDiag.errorCode, "init_failed");
+    assert.equal(h.errors.length, 0);
+  });
+});

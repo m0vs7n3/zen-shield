@@ -1661,6 +1661,47 @@ def test_lan_guard_and_block(ctx):
           f"block override not reflected: {entry}")
     set_override(session, "127.0.0.3", "auto")
 
+    # URL-cleaner redirect bypass probes: userinfo/backslash confusion and
+    # percent-encoded host digits must be rejected with unsafe_redirect before
+    # any network request reaches the loopback fixture server.
+    for label, target_q in [
+        ("userinfo-backslash", f"http://127.0.0.1:{port}\\@example.com/"),
+        ("percent-host", f"http://%31%32%37.0.0.1:{port}/pcthit"),
+    ]:
+        gadget_url = (
+            f"http://www.google.com:{port}/url?q="
+            + urllib.parse.quote(target_q, safe="")
+        )
+        server.reset()
+        navigate_fresh(session, gadget_url)
+        time.sleep(0.4)
+        seen = [
+            r["path"]
+            for r in server.snapshot_requests()
+            if not urllib.parse.urlsplit(r["path"]).path.startswith("/favicon")
+        ]
+        check(len(seen) == 0, f"{label} bypass reached local server: {seen}")
+        cur = session.current_url() or ""
+        check(
+            "127.0.0.1" not in cur and "pcthit" not in cur and "example.com" not in cur,
+            f"{label} navigated to bypass target: {cur}",
+        )
+
+    # Typed address-bar private navigation after loading a public page in the
+    # SAME tab (no about:blank reset) must keep an empty initiator and succeed.
+    server.reset()
+    navigate_fresh(session, f"http://public.test:{port}/page?before_typed=1")
+    req = server.wait_request(path_equals="/page")
+    check("before_typed=1" in req["path"], "public page did not load before typed private nav")
+    server.reset()
+    ok = session.navigate(f"http://127.0.0.1:{port}/page?typed_private=1")
+    check(ok, f"typed private navigation after public page failed: {session.last_nav_error}")
+    req = server.wait_request(path_equals="/page")
+    check("typed_private=1" in req["path"], f"typed private nav request wrong: {req['path']}")
+    cur = session.current_url() or ""
+    check(cur.startswith(f"http://127.0.0.1:{port}/page?typed_private=1"),
+          f"typed private nav did not load loopback page: {cur}")
+
 
 @test_case("wasm-failure-failopen")
 def test_wasm_failure(ctx):

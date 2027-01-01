@@ -1925,7 +1925,8 @@ describe("zen-shield background: v1.0 revision queue, backup, learned state", ()
     const r0 = (await h.sendMessage({ type: "getState" })).data.revision;
     const res = await h.sendMessage({ type: "clearLearned" });
     assert.equal(res.ok, true);
-    assert.deepEqual(calls, ["clear_learned", "export_state"], "clear_learned then export_state");
+    assert.deepEqual(calls, ["export_state", "clear_learned", "export_state"],
+      "pre-clear snapshot, clear_learned, then post-clear export_state");
     assert.equal(res.data.revision, r0 + 1);
     assert.equal(typeof res.data.stats, "object");
     assert.ok(h.storageStore.heuristicSnapshot, "snapshot persisted");
@@ -2462,5 +2463,256 @@ describe("zen-shield background: v1.0 startup revision and allowlisted main-fram
     assert.equal(seen.method, "GET");
     const init = h.wasm.calls.find((c) => c.cmd === "init");
     assert.ok(init.config.allowlist_hosts.includes("allowed.test"), "allowlist passed to core init");
+  });
+});
+
+describe("zen-shield background: v1.0 Wave 3 regressions", () => {
+  test("clearLearned storage failure rolls back core learner, snapshot, revision and returns error", async () => {
+    const oldSnapshot = {
+      version: 1,
+      domains: {
+        "learned.test": {
+          first_parties: ["a.test", "b.test"],
+          signals: { cookie_entropy: true },
+          learned_state: "cookieblock",
+          user_override: null,
+          last_seen_ms: 111,
+        },
+        "manual.test": {
+          first_parties: [],
+          signals: {},
+          learned_state: "allow",
+          user_override: "block",
+          last_seen_ms: 222,
+        },
+      },
+    };
+    const statsFor = (domains) => ({
+      requests_evaluated: 0,
+      blocked_lan: 0,
+      blocked_dns_rebind: 0,
+      blocked_cname: 0,
+      blocked_trackers: 0,
+      cookieblocked: 0,
+      urls_cleaned: 0,
+      params_stripped: 0,
+      redirects_unwrapped: 0,
+      referers_trimmed: 0,
+      learned_trackers: domains.filter((d) => d.effective_state !== "allow").length,
+    });
+    const statusesFor = (snapshot) =>
+      Object.entries((snapshot && snapshot.domains) || {}).map(([domain, rec]) => ({
+        domain,
+        effective_state: rec.user_override || rec.learned_state || "allow",
+        learned_state: rec.learned_state || "allow",
+        user_override: rec.user_override || null,
+        seen_sites: (rec.first_parties || []).length,
+        signals: rec.signals || {},
+      }));
+    let currentSnapshot = clone(oldSnapshot);
+    let currentDomains = statusesFor(currentSnapshot);
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      initialStorage: { heuristicSnapshot: oldSnapshot, revision: 3, config: { gpc_enabled: true } },
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "init") {
+          if (req.snapshot) {
+            currentSnapshot = clone(req.snapshot);
+            currentDomains = statusesFor(currentSnapshot);
+          }
+          return { ok: true, stats: statsFor(currentDomains) };
+        }
+        if (req.cmd === "export_state") {
+          return { ok: true, snapshot: clone(currentSnapshot), stats: statsFor(currentDomains) };
+        }
+        if (req.cmd === "clear_learned") {
+          const manual = currentSnapshot.domains["manual.test"];
+          currentSnapshot = manual
+            ? { version: 1, domains: { "manual.test": clone(manual) } }
+            : { version: 1, domains: {} };
+          currentDomains = statusesFor(currentSnapshot);
+          return { ok: true, stats: statsFor(currentDomains) };
+        }
+        if (req.cmd === "import_state") {
+          currentSnapshot = clone(req.snapshot || { version: 1, domains: {} });
+          currentDomains = statusesFor(currentSnapshot);
+          return { ok: true, stats: statsFor(currentDomains) };
+        }
+        if (req.cmd === "get_state") {
+          return { ok: true, stats: statsFor(currentDomains), domain_statuses: clone(currentDomains) };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    const baseline = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(baseline.revision, 3);
+    assert.ok(baseline.domains.some((d) => d.domain === "learned.test" && d.effectiveState === "cookieblock"));
+    assert.equal(baseline.stats.learnedTrackers, 2);
+
+    // Fail the snapshot/revision persistence write during clearLearned.
+    const origSet = h.browser.storage.local.set;
+    h.browser.storage.local.set = async () => {
+      throw new Error("quota");
+    };
+    const res = await h.sendMessage({ type: "clearLearned" });
+    h.browser.storage.local.set = origSet;
+    assert.equal(res.ok, false, "storage failure returns error envelope");
+    assert.equal(res.error.code, "config_failed");
+    assert.equal(typeof res.error.message, "string");
+
+    // Core learner rolled back from the pre-clear export snapshot.
+    const rollbackCall = h.wasm.calls.filter((c) => c.cmd === "import_state").at(-1);
+    assert.ok(rollbackCall, "core import_state rollback called");
+    assert.ok(rollbackCall.snapshot && rollbackCall.snapshot.domains["learned.test"],
+      "rollback snapshot restores learned.test");
+    assert.ok(rollbackCall.snapshot.domains["manual.test"], "rollback snapshot keeps override");
+
+    const after = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(after.revision, 3, "revision unchanged after failed clearLearned");
+    assert.ok(after.domains.some((d) => d.domain === "learned.test" && d.effectiveState === "cookieblock"),
+      "getState baseline restored after rollback");
+    assert.equal(after.stats.learnedTrackers, 2, "learned tracker count restored");
+    assert.deepEqual(h.storageStore.heuristicSnapshot, oldSnapshot, "persisted old snapshot intact");
+    assert.equal(h.storageStore.revision, 3, "persisted revision intact");
+  });
+
+  test("updateConfig/importSettings reject >256 list entries atomically (256 allowed)", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const before = (await h.sendMessage({ type: "getState" })).data;
+    const configBefore = JSON.stringify(before.config);
+    const revBefore = before.revision;
+    const coreBefore = h.wasm.calls.filter((c) => c.cmd === "update_config").length;
+    const storageBefore = h.storageSetCalls.length;
+    const hosts = Array.from({ length: 257 }, (_, i) => `h${i}.example`);
+    for (const key of ["allowlist_hosts", "burn_on_close_hosts"]) {
+      const res = await h.sendMessage({ type: "updateConfig", patch: { [key]: hosts } });
+      assert.equal(res.ok, false, `${key} >256 updateConfig rejected`);
+      assert.equal(res.error.code, "invalid_config");
+      const st = (await h.sendMessage({ type: "getState" })).data;
+      assert.equal(JSON.stringify(st.config), configBefore, `${key} rejected atomically`);
+      assert.equal(st.revision, revBefore);
+    }
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "update_config").length, coreBefore);
+    assert.equal(h.storageSetCalls.length, storageBefore);
+
+    // importSettings rejects >256 entries with invalid_backup, no state change.
+    const baseConfig = clone(before.config);
+    for (const key of ["allowlist_hosts", "burn_on_close_hosts"]) {
+      const backup = { schema: 1, config: { ...baseConfig, [key]: hosts } };
+      const res = await h.sendMessage({ type: "importSettings", json: JSON.stringify(backup) });
+      assert.equal(res.ok, false, `${key} >256 import rejected`);
+      assert.equal(res.error.code, "invalid_backup");
+      const st = (await h.sendMessage({ type: "getState" })).data;
+      assert.equal(JSON.stringify(st.config), configBefore);
+      assert.equal(st.revision, revBefore);
+    }
+    assert.equal(h.wasm.calls.filter((c) => c.cmd === "update_config").length, coreBefore);
+    assert.equal(h.storageSetCalls.length, storageBefore);
+
+    // Boundary: 256 entries are accepted.
+    const ok = await h.sendMessage({ type: "updateConfig", patch: { allowlist_hosts: hosts.slice(0, 256) } });
+    assert.equal(ok.ok, true, `256 entries accepted: ${JSON.stringify(ok.error || "")}`);
+    assert.equal(ok.data.config.allowlist_hosts.length, 256);
+  });
+
+  test("background forwards now_ms to clear/reset/update/import core payloads", async () => {
+    const h = await loadShieldBackground({ tabs: [ACTIVE_HTTP_TAB] });
+    await h.flush();
+    const assertNowMs = (req, label) => {
+      assert.ok(req, `${label} call present`);
+      assert.ok(
+        Number.isInteger(req.now_ms) && req.now_ms > 0,
+        `${label} payload has positive integer now_ms: ${JSON.stringify(req.now_ms)}`
+      );
+    };
+
+    assertNowMs(h.wasm.calls.find((c) => c.cmd === "init"), "startup init");
+    for (const call of h.wasm.calls.filter((c) => c.cmd === "export_state")) {
+      assertNowMs(call, "export_state");
+    }
+
+    const up = await h.sendMessage({ type: "updateConfig", patch: { gpc_enabled: false } });
+    assert.equal(up.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "update_config").at(-1), "updateConfig");
+
+    const reset = await h.sendMessage({ type: "resetConfig", scope: "settings" });
+    assert.equal(reset.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "update_config").at(-1), "resetConfig");
+
+    const pause = await h.sendMessage({ type: "site", action: "pause", host: "paused.test" });
+    assert.equal(pause.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "update_config").at(-1), "site pause");
+
+    const cl = await h.sendMessage({ type: "clearLearned" });
+    assert.equal(cl.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "clear_learned").at(-1), "clearLearned");
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "export_state").at(-1), "clearLearned export_state");
+
+    const rs = await h.sendMessage({ type: "resetStats" });
+    assert.equal(rs.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "reset_stats").at(-1), "resetStats");
+
+    const exp = await h.sendMessage({ type: "exportSettings" });
+    assert.equal(exp.ok, true);
+    const backup = clone(exp.data.backup);
+    backup.config.gpc_enabled = false;
+    const imp = await h.sendMessage({ type: "importSettings", json: JSON.stringify(backup) });
+    assert.equal(imp.ok, true);
+    assertNowMs(h.wasm.calls.filter((c) => c.cmd === "update_config").at(-1), "importSettings");
+  });
+
+  test("getState passes now_ms and surfaces core TTL-pruned domains/learned_trackers", async () => {
+    const h = await loadShieldBackground({
+      tabs: [ACTIVE_HTTP_TAB],
+      coreHandler: (req, idx, harness) => {
+        if (req.cmd === "get_state") {
+          assert.ok(Number.isInteger(req.now_ms) && req.now_ms > 0, "get_state carries now_ms");
+          return {
+            ok: true,
+            stats: {
+              requests_evaluated: 1,
+              blocked_lan: 0,
+              blocked_dns_rebind: 0,
+              blocked_cname: 0,
+              blocked_trackers: 0,
+              cookieblocked: 0,
+              urls_cleaned: 0,
+              params_stripped: 0,
+              redirects_unwrapped: 0,
+              referers_trimmed: 0,
+              learned_trackers: 1,
+            },
+            domain_statuses: [
+              {
+                domain: "active.test",
+                effective_state: "cookieblock",
+                learned_state: "cookieblock",
+                user_override: null,
+                seen_sites: 2,
+                signals: { query_id_entropy: true },
+              },
+              {
+                // Expired record pruned by core TTL: effective Allow, zero sites.
+                domain: "expired.test",
+                effective_state: "allow",
+                learned_state: "allow",
+                user_override: null,
+                seen_sites: 0,
+                signals: {},
+              },
+            ],
+          };
+        }
+        return defaultCoreResponse(req, harness);
+      },
+    });
+    await h.flush();
+    const st = (await h.sendMessage({ type: "getState" })).data;
+    assert.equal(st.stats.learnedTrackers, 1, "TTL-pruned learned_trackers from core");
+    assert.ok(st.domains.some((d) => d.domain === "active.test" && d.effectiveState === "cookieblock"));
+    assert.equal(st.domains.some((d) => d.domain === "expired.test"), false,
+      "expired allow-only domain omitted from state");
   });
 });

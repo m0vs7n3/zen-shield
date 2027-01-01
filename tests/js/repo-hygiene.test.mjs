@@ -9,6 +9,24 @@ import { REPO, SHIELD_EXT, readText, readJson, listFiles } from "./harness.mjs";
 const run = (cmd, args, opts = {}) =>
   spawnSync(cmd, args, { cwd: REPO, encoding: "utf8", ...opts });
 
+// Removed-product tokens are assembled from fragments so this test file has
+// no contiguous forbidden literal of its own and can be included in the scan.
+const removedToken = (...parts) => parts.join("");
+const forbiddenRemoved = new RegExp(
+  [
+    removedToken("zen", "-", "slim"),
+    removedToken("zen", "_", "slim"),
+    removedToken("embed", "-zen", "-", "slim"),
+    removedToken("package", "-", "slim"),
+    removedToken("benchmark", "-", "zen"),
+    removedToken("blood", "shell"),
+    removedToken("blood", "-", "browser"),
+    removedToken("memory", "\\.", "json"),
+  ].join("|"),
+  "i"
+);
+const forbiddenBenchmarkFile = removedToken("memory", ".", "json");
+
 describe("repo hygiene: single-product repository", () => {
   test("only the zen-shield extension and workspace crates remain", () => {
     const crates = fs.readdirSync(path.join(REPO, "crates")).sort();
@@ -30,9 +48,6 @@ describe("repo hygiene: single-product repository", () => {
       "crates",
       "extensions",
     ].filter((p) => fs.existsSync(path.join(REPO, p)));
-    // The diagnostics engine identifier "blood-browser-wasm" is mandated by
-    // the v1.0 contract; other removed-product names remain forbidden.
-    const forbidden = /zen-slim|zen_slim|embed-zen-slim|package-slim|benchmark-zen|bloodshell|blood-browser|memory\.json/i;
     const files = [];
     const walk = (rel) => {
       const full = path.join(REPO, rel);
@@ -43,12 +58,12 @@ describe("repo hygiene: single-product repository", () => {
           walk(path.join(rel, name));
         }
       } else if (/\.(md|json|js|mjs|py|sh|toml|yml|yaml|svg|html|css)$/.test(rel)) {
-        if (rel === "tests/js/repo-hygiene.test.mjs") return;
         files.push(rel);
       }
     };
     roots.forEach(walk);
-    const hits = files.filter((f) => forbidden.test(readText(path.join(REPO, f))));
+    assert.ok(files.includes("tests/js/repo-hygiene.test.mjs"), "scan includes this test file");
+    const hits = files.filter((f) => forbiddenRemoved.test(readText(path.join(REPO, f))));
     assert.deepEqual(hits, [], `removed-product references found in: ${hits.join(", ")}`);
     // Scanned trees must actually include crates and extensions.
     assert.ok(files.some((f) => f.startsWith("crates/")), "crates scanned");
@@ -71,13 +86,14 @@ describe("repo hygiene: single-product repository", () => {
     const sizes = readText(path.join(REPO, "scripts/check-sizes.sh"));
     assert.match(sizes, /230 \* 1024|230 KiB/);
     assert.match(sizes, /zen-shield@neonbrowser\.org\.xpi/);
-    assert.ok(!/zen-slim/.test(sizes));
+    assert.ok(!forbiddenRemoved.test(sizes));
   });
 
   test("smoke test targets only the zen-shield addon id and fails early exits", () => {
     const smoke = readText(path.join(REPO, "scripts/smoke-zen.py"));
     assert.match(smoke, /zen-shield@neonbrowser\.org/);
-    assert.ok(!/zen-slim|SLIM/.test(smoke));
+    assert.ok(!forbiddenRemoved.test(smoke));
+    assert.ok(!/\bSLIM\b/.test(smoke), "no removed product name");
     assert.match(smoke, /package-shield\.sh/);
     assert.match(smoke, /timed_out_early/, "early browser exit is tracked");
     assert.match(smoke, /NOT FOUND in extensions\.json/, "missing expected addon fails");
@@ -143,7 +159,7 @@ describe("repo hygiene: single-product repository", () => {
     assert.ok(pkg.devDependencies.eslint);
     assert.ok(pkg.devDependencies["web-ext"]);
     assert.ok(pkg.devDependencies["playwright-core"]);
-    assert.ok(!/zen-slim/.test(JSON.stringify(pkg)));
+    assert.ok(!forbiddenRemoved.test(JSON.stringify(pkg)));
   });
 
   test("CI runs full gate, builds wasm before JS tests, packages only shield XPI, smoke + e2e ESR", () => {
@@ -168,7 +184,8 @@ describe("repo hygiene: single-product repository", () => {
     ]) {
       assert.ok(wf.includes(needle), `CI contains: ${needle}`);
     }
-    assert.ok(!/zen-slim|package-slim|package-ext/.test(wf), "CI has no browser-side refs");
+    assert.ok(!forbiddenRemoved.test(wf), "CI has no removed-product refs");
+    assert.ok(!new RegExp(["package", "-", "ext"].join("")).test(wf), "CI has no removed package target");
     for (const m of wf.matchAll(/scripts\/([A-Za-z0-9_.-]+)/g)) {
       assert.ok(fs.existsSync(path.join(REPO, "scripts", m[1])), `CI references existing scripts/${m[1]}`);
     }
@@ -206,7 +223,7 @@ describe("repo hygiene: single-product repository", () => {
     assert.ok(lat.meta.wasm_bytes > 0);
     const cleanCase = lat.cases.find((c) => c.name === "on_before_request_clean_url");
     assert.ok(cleanCase && cleanCase.p95_us > 0, "clean URL case present");
-    assert.ok(!fs.existsSync(path.join(dataDir, "memory.json")), "no memory benchmark data remains");
+    assert.ok(!fs.existsSync(path.join(dataDir, forbiddenBenchmarkFile)), "no stale memory benchmark data remains");
     for (const asset of [
       "docs/assets/banner.svg",
       "docs/assets/architecture.svg",
