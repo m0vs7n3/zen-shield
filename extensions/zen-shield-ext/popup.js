@@ -132,6 +132,18 @@
     malformed: "Shield sent an unexpected response. Try again.",
   };
 
+  const SAFE_DIAGNOSTIC_ERRORS = new Set([
+    ...Object.keys(FRIENDLY_ERRORS),
+    "internal_error",
+    "unsupported_message",
+    "invalid_snapshot",
+    "wasm_error",
+    "init_timeout",
+    "dns_failed",
+    "unknown_error",
+    "queue_failed",
+  ]);
+
   let state = null;
   let initialized = false;
   let activeTab = "overview";
@@ -484,13 +496,40 @@
     return { disabled: false, reason: "", noteId: "" };
   }
 
+  function sanitizeDiagnosticToken(value, maxLen) {
+    if (typeof value !== "string") return null;
+    const token = value.trim();
+    if (!token || token.length > (maxLen || 48)) return null;
+    if (SAFE_DIAGNOSTIC_ERRORS.has(token)) return token;
+    if (/^[a-z][a-z0-9_]{0,47}$/.test(token) && token.includes("_")) {
+      return token;
+    }
+    return null;
+  }
+
+  function sanitizeDiagnosticEngine(value) {
+    if (typeof value !== "string") return null;
+    const token = value.trim();
+    if (!token || token.length > 64) return null;
+    if (/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(token)) return token;
+    return null;
+  }
+
   function buildDiagnostics(st) {
     const src = st && typeof st === "object" ? st : {};
     const stats = normalizeStats(src.stats);
     const diag = normalizeDiagnostics(src.diagnostics);
+    const rawError = typeof src.error === "string" && src.error.trim() ? src.error.trim() : null;
+    const errorCode = sanitizeDiagnosticToken(rawError, 48);
+    const statsSince =
+      typeof diag.statsSince === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(diag.statsSince)
+        ? diag.statsSince
+        : "session";
     return {
       ready: src.ready === true,
-      error: typeof src.error === "string" && src.error ? src.error : null,
+      errorPresent: Boolean(rawError),
+      error: errorCode,
+      errorCode,
       stats: {
         blocked: stats.blocked,
         cookieblocked: stats.cookieblocked,
@@ -498,12 +537,12 @@
         learnedTrackers: stats.learnedTrackers,
       },
       diagnostics: {
-        engine: diag.engine,
+        engine: sanitizeDiagnosticEngine(diag.engine),
         wasmReady: diag.wasmReady,
         schema: diag.schema,
         learnedDomains: diag.learnedDomains,
-        statsSince: diag.statsSince,
-        lastError: diag.lastError,
+        statsSince,
+        lastError: sanitizeDiagnosticToken(diag.lastError, 48),
       },
     };
   }
@@ -1993,6 +2032,12 @@
     }
     if (!res.ok) {
       await refresh({ force: true });
+      if (res.error && res.error.code === "invalid_config") {
+        siteErrors[listKey] =
+          "Couldn't add that site. The list may be full; remove one first.";
+        render(state, { force: true });
+        focusElement(input);
+      }
       toast(friendlyError(res.error), "error");
       return;
     }
