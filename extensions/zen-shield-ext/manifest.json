@@ -1,15 +1,18 @@
 {
   "manifest_version": 2,
   "name": "zen-shield",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Modular Rust-WASM privacy & security engine: adaptive heuristic tracker learner, LAN/IPv6/DNS-rebinding guard, smart URL sanitizer, GPC/Referer shield, and site data surgeon.",
   "browser_specific_settings": {
     "gecko": {
       "id": "zen-shield@neonbrowser.org",
-      "strict_min_version": "115.0"
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
     }
   },
-  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+  "content_security_policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
   "permissions": [
     "webRequest",
     "webRequestBlocking",

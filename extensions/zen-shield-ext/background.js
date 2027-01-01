@@ -1,6 +1,7 @@
 "use strict";
 
 const CONFIG_SCHEMA = 3;
+const BACKUP_SCHEMA = 1;
 const BOOLEAN_CONFIG_KEYS = [
   "enabled",
   "url_cleaner_enabled",
@@ -55,8 +56,37 @@ const DNS_SUCCESS_TTL_MS = 5 * 60 * 1000;
 const DNS_NEGATIVE_TTL_MS = 60 * 1000;
 const DNS_MAX_ENTRIES = 2048;
 const MAX_KNOWN_DOMAINS = 1000;
+const MAX_SNAPSHOT_DOMAINS = 500;
+const MAX_SNAPSHOT_FIRST_PARTIES = 100;
+const TRACKER_STATES = ["allow", "cookieblock", "block"];
+const TRACKER_STATE_SET = new Set(TRACKER_STATES);
+const ENGINE_NAME = "blood-browser-wasm";
+const PAGE_WIPE_CODE = `(function () {
+  try { globalThis.localStorage.clear(); } catch (_e) {}
+  try { globalThis.sessionStorage.clear(); } catch (_e) {}
+  try {
+    var cachesApi = globalThis.caches;
+    if (cachesApi && typeof cachesApi.keys === "function") {
+      cachesApi.keys().then(function (keys) {
+        return Promise.all((keys || []).map(function (key) { return cachesApi.delete(key); }));
+      }).catch(function () {});
+    }
+  } catch (_e) {}
+  try {
+    var idb = globalThis.indexedDB;
+    if (idb && typeof idb.databases === "function") {
+      idb.databases().then(function (dbs) {
+        (dbs || []).forEach(function (db) {
+          try { if (db && db.name) idb.deleteDatabase(db.name); } catch (_e) {}
+        });
+      }).catch(function () {});
+    }
+  } catch (_e) {}
+  return true;
+})()`;
 
 let config = buildConfig(DEFAULT_CONFIG_VALUES, {});
+let revision = 0;
 let wasmReady = false;
 let wasmError = null;
 let lastStats = null;
@@ -69,12 +99,12 @@ let initAttempt = 0;
 let initTimer = null;
 let initResolve = null;
 
-let persistInFlight = null;
-let persistQueued = false;
+let mutationQueue = Promise.resolve();
+let storageWriteDepth = 0;
 
 // host -> { ips, cname, negative, expiresAt }
 const dnsCache = new Map();
-// host -> Promise<info> (single-flight)
+// host -> Promise<info> (single-flight while pending)
 const dnsInflight = new Map();
 
 // tabId -> current top-level URL / host
@@ -101,6 +131,45 @@ function safeAsync(fn) {
 function addEventListenerSafe(event, listener) {
   if (event && typeof event.addListener === "function") {
     event.addListener(listener);
+  }
+}
+
+function enqueueMutation(task) {
+  const run = mutationQueue.then(
+    () => task(),
+    () => task()
+  );
+  mutationQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function storageSetSafe(obj) {
+  storageWriteDepth += 1;
+  try {
+    await browser.storage.local.set(obj);
+  } finally {
+    storageWriteDepth -= 1;
+  }
+}
+
+async function storageRemoveSafe(keys) {
+  storageWriteDepth += 1;
+  try {
+    if (browser.storage && browser.storage.local) {
+      if (typeof browser.storage.local.remove === "function") {
+        await browser.storage.local.remove(keys);
+      } else if (typeof browser.storage.local.set === "function") {
+        const list = Array.isArray(keys) ? keys : [keys];
+        const patch = {};
+        for (const key of list) patch[key] = null;
+        await browser.storage.local.set(patch);
+      }
+    }
+  } finally {
+    storageWriteDepth -= 1;
   }
 }
 
@@ -214,9 +283,9 @@ function buildConfig(base, clean) {
   }
   for (const key of LIST_CONFIG_KEYS) {
     if (Array.isArray(patch[key])) {
-      out[key] = patch[key].slice();
+      out[key] = normalizeHostList(patch[key]);
     } else if (Array.isArray(source[key])) {
-      out[key] = source[key].slice();
+      out[key] = normalizeHostList(source[key]);
     } else {
       out[key] = [];
     }
@@ -256,8 +325,16 @@ function migrateConfig(raw) {
   return buildConfig(DEFAULT_CONFIG_VALUES, clean);
 }
 
+function publicConfigOf(cfg) {
+  return buildConfig(cfg || config, {});
+}
+
 function publicConfig() {
-  return buildConfig(config, {});
+  return publicConfigOf(config);
+}
+
+function coreConfigOf(cfg) {
+  return publicConfigOf(cfg);
 }
 
 function coreConfig() {
@@ -281,6 +358,11 @@ function isHostMatchList(host, list) {
       .replace(/\.$/, "");
     return e.length > 0 && (hl === e || hl.endsWith(`.${e}`));
   });
+}
+
+function hostMatchesOrSubdomain(host, base) {
+  if (!host || !base) return false;
+  return host === base || host.endsWith(`.${base}`);
 }
 
 function isPrivateHost(host) {
@@ -367,12 +449,50 @@ function isPlainObject(value) {
 
 function isValidSnapshotShape(value) {
   if (!isPlainObject(value)) return false;
-  if (
-    Object.prototype.hasOwnProperty.call(value, "domains") &&
-    value.domains !== undefined &&
-    !isPlainObject(value.domains)
-  ) {
-    return false;
+  if (!isPlainObject(value.domains)) return false;
+  const domains = value.domains;
+  const keys = Object.keys(domains);
+  if (keys.length > MAX_SNAPSHOT_DOMAINS) return false;
+  for (const domain of keys) {
+    if (typeof domain !== "string") return false;
+    const trimmed = domain.trim();
+    if (!trimmed || trimmed.length > 253 || /[\s/?#\\]/.test(trimmed)) return false;
+    const record = domains[domain];
+    if (!isPlainObject(record)) return false;
+    if (Object.prototype.hasOwnProperty.call(record, "first_parties")) {
+      const parties = record.first_parties;
+      if (!Array.isArray(parties) || parties.length > MAX_SNAPSHOT_FIRST_PARTIES) {
+        return false;
+      }
+      for (const party of parties) {
+        if (typeof party !== "string") return false;
+        const pt = party.trim();
+        if (!pt || pt.length > 253 || /[\s/?#\\]/.test(pt)) return false;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "signals") && record.signals !== undefined) {
+      if (!isPlainObject(record.signals)) return false;
+      for (const signalValue of Object.values(record.signals)) {
+        if (typeof signalValue !== "boolean") return false;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "learned_state")) {
+      if (!TRACKER_STATE_SET.has(record.learned_state)) return false;
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "user_override")) {
+      if (record.user_override !== null && !TRACKER_STATE_SET.has(record.user_override)) {
+        return false;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "last_seen_ms")) {
+      if (
+        typeof record.last_seen_ms !== "number" ||
+        !Number.isFinite(record.last_seen_ms) ||
+        record.last_seen_ms < 0
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -380,13 +500,7 @@ function isValidSnapshotShape(value) {
 async function clearStoredSnapshot() {
   storedSnapshot = null;
   try {
-    if (browser.storage && browser.storage.local) {
-      if (typeof browser.storage.local.remove === "function") {
-        await browser.storage.local.remove("heuristicSnapshot");
-      } else if (typeof browser.storage.local.set === "function") {
-        await browser.storage.local.set({ heuristicSnapshot: null });
-      }
-    }
+    await storageRemoveSafe("heuristicSnapshot");
   } catch (_e) {
     // Snapshot cleanup must never block init.
   }
@@ -395,20 +509,23 @@ async function clearStoredSnapshot() {
 async function loadStoredConfig() {
   let stored = null;
   try {
-    stored = await browser.storage.local.get(["config", "heuristicSnapshot"]);
+    stored = await browser.storage.local.get(["config", "heuristicSnapshot", "revision"]);
   } catch (_e) {
     stored = null;
   }
   if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    const rawRevision = stored.revision;
+    revision =
+      typeof rawRevision === "number" && Number.isFinite(rawRevision) && rawRevision >= 0
+        ? Math.trunc(rawRevision)
+        : 0;
     const rawSnapshot = stored.heuristicSnapshot;
     if (rawSnapshot == null) {
       storedSnapshot = null;
     } else if (isValidSnapshotShape(rawSnapshot)) {
       storedSnapshot = rawSnapshot;
-      if (isPlainObject(rawSnapshot.domains)) {
-        for (const domain of Object.keys(rawSnapshot.domains).slice(0, MAX_KNOWN_DOMAINS)) {
-          addSeenDomain(domain);
-        }
+      for (const domain of Object.keys(rawSnapshot.domains).slice(0, MAX_SNAPSHOT_DOMAINS)) {
+        addSeenDomain(domain);
       }
     } else {
       await clearStoredSnapshot();
@@ -418,7 +535,7 @@ async function loadStoredConfig() {
     config = migrated;
     if (!raw || JSON.stringify(raw) !== JSON.stringify(migrated)) {
       try {
-        await browser.storage.local.set({ config: migrated });
+        await storageSetSafe({ config: migrated });
       } catch (_e) {
         // Best-effort migration persistence.
       }
@@ -426,6 +543,17 @@ async function loadStoredConfig() {
   } else {
     storedSnapshot = null;
     config = migrateConfig(null);
+    revision = 0;
+  }
+}
+
+function resetBridgeGeneration() {
+  try {
+    if (typeof initShieldWasm === "function" && typeof initShieldWasm.reset === "function") {
+      initShieldWasm.reset();
+    }
+  } catch (_e) {
+    // Ignore bridge reset failures; a newer generation still starts below.
   }
 }
 
@@ -461,14 +589,20 @@ function beginInit() {
     closed = true;
     wasmReady = false;
     wasmError = "init_timeout";
+    // Invalidate the hung instantiation so a later retry is never pinned to it
+    // and a late resolution cannot replace newer exports.
+    resetBridgeGeneration();
     resolveDone();
   }, INIT_TIMEOUT_MS);
 
   (async () => {
     try {
       await configLoadedPromise;
-      await initShieldWasm();
+      const exportsAvailable = await initShieldWasm();
       if (gen !== initAttempt || closed) return;
+      if (!exportsAvailable) {
+        throw new Error("wasm_unavailable");
+      }
       let snapshot = null;
       if (storedSnapshot != null) {
         if (isValidSnapshotShape(storedSnapshot)) {
@@ -482,6 +616,7 @@ function beginInit() {
         cmd: "init",
         config: coreConfig(),
         snapshot: snapshot || null,
+        now_ms: Date.now(),
       });
       if (gen !== initAttempt || closed) return;
       if ((!res || res.ok !== true) && snapshot) {
@@ -493,6 +628,7 @@ function beginInit() {
           cmd: "init",
           config: coreConfig(),
           snapshot: null,
+          now_ms: Date.now(),
         });
         if (gen !== initAttempt || closed) return;
       }
@@ -544,6 +680,20 @@ function formatStats(stats) {
   };
 }
 
+function currentStats() {
+  return lastStats || {};
+}
+
+function sanitizeDiagError(value) {
+  if (value == null) return null;
+  let text = String(value);
+  const colon = text.indexOf(":");
+  if (colon > 0) text = text.slice(0, colon);
+  if (!text || /[./\\\s]/.test(text)) return "error";
+  if (text.length > 64) text = text.slice(0, 64);
+  return text;
+}
+
 function addSeenDomain(domain) {
   if (typeof domain !== "string") return;
   const d = domain.trim().toLowerCase().replace(/\.$/, "");
@@ -591,14 +741,11 @@ function recordThirdParty(tabId, domain) {
 function getInitiatorUrl(details) {
   const originUrl = typeof details.originUrl === "string" ? details.originUrl : "";
   const documentUrl = typeof details.documentUrl === "string" ? details.documentUrl : "";
-  if (details.type === "main_frame") {
-    return originUrl || documentUrl || "";
-  }
   if (originUrl) return originUrl;
+  if (documentUrl) return documentUrl;
   const tabId = details.tabId;
   if (typeof tabId === "number" && tabId >= 0) {
-    const tabUrl = tabUrls.get(tabId);
-    if (tabUrl) return tabUrl;
+    return tabUrls.get(tabId) || "";
   }
   return "";
 }
@@ -629,31 +776,27 @@ function resolveDnsSingleFlight(host) {
   if (existing) return existing;
 
   const task = (async () => {
-    let info;
-    let ttl = DNS_SUCCESS_TTL_MS;
-    try {
-      const res = await browser.dns.resolve(host, ["canonical_name"]);
-      const ips =
-        Array.isArray(res && res.addresses) && res.addresses
-          ? res.addresses.filter((addr) => typeof addr === "string")
-          : [];
-      const cname =
-        res && typeof res.canonicalName === "string" && res.canonicalName
-          ? res.canonicalName
-          : null;
-      const negative = ips.length === 0 && !cname;
-      info = { ips, cname, negative };
-      if (negative) ttl = DNS_NEGATIVE_TTL_MS;
-    } catch (_e) {
-      info = { ips: [], cname: null, negative: true };
-      ttl = DNS_NEGATIVE_TTL_MS;
+    const res = await browser.dns.resolve(host, ["canonical_name"]);
+    const ips =
+      Array.isArray(res && res.addresses) && res.addresses
+        ? res.addresses.filter((addr) => typeof addr === "string")
+        : [];
+    const cname =
+      res && typeof res.canonicalName === "string" && res.canonicalName
+        ? res.canonicalName
+        : null;
+    const negative = ips.length === 0 && !cname;
+    const info = { ips, cname, negative };
+    // Cache only successful resolutions, and only while this lookup is still
+    // the current in-flight entry (a timed-out lookup must not cache late).
+    if (dnsInflight.get(host) === tracked) {
+      dnsCacheSet(host, {
+        ips: info.ips,
+        cname: info.cname,
+        negative: info.negative,
+        expiresAt: Date.now() + (negative ? DNS_NEGATIVE_TTL_MS : DNS_SUCCESS_TTL_MS),
+      });
     }
-    dnsCacheSet(host, {
-      ips: info.ips,
-      cname: info.cname,
-      negative: info.negative,
-      expiresAt: Date.now() + ttl,
-    });
     return info;
   })();
 
@@ -665,28 +808,28 @@ function resolveDnsSingleFlight(host) {
 }
 
 function waitForDns(host, timeoutMs) {
+  const promise = resolveDnsSingleFlight(host);
   return new Promise((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      resolve({ timedOut: true, info: null });
+      if (dnsInflight.get(host) === promise) dnsInflight.delete(host);
+      resolve({ timedOut: true, error: false, info: null });
     }, timeoutMs);
-    resolveDnsSingleFlight(host).then(
+    promise.then(
       (info) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ timedOut: false, info });
+        resolve({ timedOut: false, error: false, info });
       },
       () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({
-          timedOut: false,
-          info: { ips: [], cname: null, negative: true },
-        });
+        if (dnsInflight.get(host) === promise) dnsInflight.delete(host);
+        resolve({ timedOut: false, error: true, info: null });
       }
     );
   });
@@ -715,7 +858,7 @@ function applyDnsGuard(details, initiatorUrl, info) {
   const res = shieldCallSync({
     cmd: "on_dns_resolved",
     url: details.url,
-    initiator_url: initiatorUrl,
+    origin_url: initiatorUrl,
     is_main_frame: details.type === "main_frame",
     resolved_ips: Array.isArray(info && info.ips) ? info.ips : [],
     cname: info && info.cname ? info.cname : null,
@@ -734,40 +877,37 @@ function applyDnsGuard(details, initiatorUrl, info) {
     bumpTabBadge(details.tabId);
     return { cancel: true };
   }
+  if (dec.redirect_url && dec.redirect_url !== details.url) {
+    if (details.type === "main_frame" && typeof details.tabId === "number" && details.tabId >= 0) {
+      tabUrls.set(details.tabId, dec.redirect_url);
+      tabHosts.set(details.tabId, hostOf(dec.redirect_url));
+    }
+    bumpTabBadge(details.tabId);
+    return { redirectUrl: dec.redirect_url };
+  }
   return {};
 }
 
-async function persistSnapshot() {
-  if (!wasmReady) return;
-  if (persistInFlight) {
-    persistQueued = true;
-    return persistInFlight;
-  }
-  const run = async () => {
+function persistSnapshot() {
+  return enqueueMutation(async () => {
     if (!wasmReady) return;
     try {
       const res = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
-      if (res && res.ok === true && res.snapshot) {
-        if (res.stats) updateLastStats(res.stats);
-        storedSnapshot = res.snapshot;
-        try {
-          await browser.storage.local.set({ heuristicSnapshot: res.snapshot });
-        } catch (_e) {
-          // Best-effort snapshot persistence.
-        }
+      if (!res || res.ok !== true || !res.snapshot) return;
+      if (res.stats) updateLastStats(res.stats);
+      if (JSON.stringify(res.snapshot) === JSON.stringify(storedSnapshot)) return;
+      const nextRevision = revision + 1;
+      try {
+        await storageSetSafe({ heuristicSnapshot: res.snapshot, revision: nextRevision });
+      } catch (_e) {
+        return;
       }
+      storedSnapshot = res.snapshot;
+      revision = nextRevision;
     } catch (_e) {
       // Best-effort snapshot persistence.
     }
-  };
-  persistInFlight = run().finally(() => {
-    persistInFlight = null;
-    if (persistQueued) {
-      persistQueued = false;
-      persistSnapshot();
-    }
-  });
-  return persistInFlight;
+  }).catch(() => {});
 }
 
 function refreshTabBadge(tabId, urlOverride) {
@@ -820,25 +960,51 @@ async function refreshAllBadges() {
   }
 }
 
-function rollbackWasmConfig() {
+function rollbackWasmConfig(targetConfig) {
   if (!wasmReady) return;
   try {
-    shieldCallSync({ cmd: "update_config", config: coreConfig() });
+    shieldCallSync({ cmd: "update_config", config: coreConfigOf(targetConfig || config) });
   } catch (_err) {
     // Ignore rollback sync failure.
   }
 }
 
-async function saveConfig() {
+async function saveConfigCandidate(nextConfig, failureMessage) {
+  const previousConfig = config;
+  const previousRevision = revision;
+  const nextRevision = previousRevision + 1;
+  // Persist first; only publish to memory and core once storage succeeded.
+  try {
+    await storageSetSafe({ config: nextConfig, revision: nextRevision });
+  } catch (_e) {
+    if (revision === previousRevision) {
+      config = previousConfig;
+    }
+    return errorEnvelope("config_failed", failureMessage || "Failed to save configuration");
+  }
   if (wasmReady) {
-    const res = shieldCallSync({ cmd: "update_config", config: coreConfig() });
+    const res = shieldCallSync({ cmd: "update_config", config: coreConfigOf(nextConfig) });
     if (!res || res.ok !== true) {
-      throw new Error((res && res.error) || "Failed to update WASM config");
+      if (revision === previousRevision) {
+        try {
+          await storageSetSafe({ config: previousConfig, revision: previousRevision });
+        } catch (_e) {
+          // Best-effort storage rollback.
+        }
+        rollbackWasmConfig(previousConfig);
+      }
+      return errorEnvelope("config_failed", "Failed to update protection engine");
     }
     if (res.stats) updateLastStats(res.stats);
   }
-  await browser.storage.local.set({ config: publicConfig() });
+  config = nextConfig;
+  revision = nextRevision;
   await refreshAllBadges();
+  return okEnvelope({
+    config: publicConfig(),
+    revision,
+    stats: formatStats(currentStats()),
+  });
 }
 
 function applyHeaderMutations(headers, mutations) {
@@ -896,25 +1062,30 @@ function recordMainFrameNavigation(details) {
 
 function handleBeforeRequest(details) {
   if (!isNetworkUrl(details.url)) return {};
+  const initiatorUrl = getInitiatorUrl(details);
   if (details.type === "main_frame") recordMainFrameNavigation(details);
   if (!wasmReady) {
     if (wasmError || !initPromise) return {};
     return initPromise.then(
-      () => (wasmReady ? handleBeforeRequestReady(details) : {}),
+      () => (wasmReady ? handleBeforeRequestReady(details, initiatorUrl) : {}),
       () => ({})
     );
   }
-  return handleBeforeRequestReady(details);
+  return handleBeforeRequestReady(details, initiatorUrl);
 }
 
-function handleBeforeRequestReady(details) {
+function handleBeforeRequestReady(details, initiatorUrl) {
   const isMain = details.type === "main_frame";
-  const initiatorUrl = getInitiatorUrl(details);
+  const method =
+    typeof details.method === "string" && details.method.length > 0
+      ? details.method
+      : "GET";
   const res = shieldCallSync({
     cmd: "on_before_request",
     url: details.url,
-    initiator_url: initiatorUrl,
+    origin_url: initiatorUrl,
     is_main_frame: isMain,
+    method,
     now_ms: Date.now(),
   });
   if (!res || res.ok !== true) return {};
@@ -946,7 +1117,7 @@ function handleBeforeRequestReady(details) {
       return applyDnsGuard(details, initiatorUrl, cached);
     }
     return waitForDns(targetHost, config.dns_timeout_ms).then((outcome) => {
-      if (outcome.timedOut || !outcome.info) return {};
+      if (outcome.timedOut || outcome.error || !outcome.info) return {};
       const lanDnsActive =
         config.lan_guard_enabled &&
         (config.lan_block_dns_rebinding || config.lan_block_cname_cloaking);
@@ -961,17 +1132,18 @@ function handleBeforeRequestReady(details) {
 
 function handleBeforeSendHeaders(details) {
   if (!isHttpUrl(details.url)) return {};
+  const initiatorUrl = getInitiatorUrl(details);
   if (!wasmReady) {
     if (wasmError || !initPromise) return {};
     return initPromise.then(
-      () => (wasmReady ? handleBeforeSendHeadersReady(details) : {}),
+      () => (wasmReady ? handleBeforeSendHeadersReady(details, initiatorUrl) : {}),
       () => ({})
     );
   }
-  return handleBeforeSendHeadersReady(details);
+  return handleBeforeSendHeadersReady(details, initiatorUrl);
 }
 
-function handleBeforeSendHeadersReady(details) {
+function handleBeforeSendHeadersReady(details, initiatorUrl) {
   const requestHeaders = Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
   const headers = requestHeaders.map((h) => ({
     name: String((h && h.name) || ""),
@@ -980,7 +1152,8 @@ function handleBeforeSendHeadersReady(details) {
   const res = shieldCallSync({
     cmd: "on_before_send_headers",
     url: details.url,
-    initiator_url: getInitiatorUrl(details),
+    origin_url: initiatorUrl,
+    is_main_frame: details.type === "main_frame",
     headers,
     now_ms: Date.now(),
   });
@@ -1006,18 +1179,19 @@ function handleBeforeSendHeadersReady(details) {
 }
 
 function handleHeadersReceived(details) {
-  if (!isHttpUrl(details.url) || details.type === "main_frame") return {};
+  if (!isHttpUrl(details.url)) return {};
+  const initiatorUrl = getInitiatorUrl(details);
   if (!wasmReady) {
     if (wasmError || !initPromise) return {};
     return initPromise.then(
-      () => (wasmReady ? handleHeadersReceivedReady(details) : {}),
+      () => (wasmReady ? handleHeadersReceivedReady(details, initiatorUrl) : {}),
       () => ({})
     );
   }
-  return handleHeadersReceivedReady(details);
+  return handleHeadersReceivedReady(details, initiatorUrl);
 }
 
-function handleHeadersReceivedReady(details) {
+function handleHeadersReceivedReady(details, initiatorUrl) {
   const responseHeaders = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
   const headers = [];
   for (const h of responseHeaders) {
@@ -1034,7 +1208,8 @@ function handleHeadersReceivedReady(details) {
   const res = shieldCallSync({
     cmd: "on_headers_received",
     url: details.url,
-    initiator_url: getInitiatorUrl(details),
+    origin_url: initiatorUrl,
+    is_main_frame: details.type === "main_frame",
     headers,
     now_ms: Date.now(),
   });
@@ -1129,9 +1304,126 @@ async function setupContextMenus() {
   }
 }
 
-async function wipeOriginData(host) {
+async function collectOpenTabsSafe() {
+  try {
+    const tabs = await browser.tabs.query({});
+    return Array.isArray(tabs) ? tabs : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
+function tabHostOf(tab) {
+  if (!tab) return "";
+  if (typeof tab.url === "string" && tab.url) {
+    return isHttpUrl(tab.url) ? hostOf(tab.url) : "";
+  }
+  if (typeof tab.id === "number" && tab.id >= 0) {
+    const url = tabUrls.get(tab.id) || "";
+    return isHttpUrl(url) ? hostOf(url) : "";
+  }
+  return "";
+}
+
+function clearPageDataInPage() {
+  try {
+    globalThis.localStorage.clear();
+  } catch (_e) {
+    // Ignore inaccessible storage.
+  }
+  try {
+    globalThis.sessionStorage.clear();
+  } catch (_e) {
+    // Ignore inaccessible storage.
+  }
+  try {
+    const cachesApi = globalThis.caches;
+    if (cachesApi && typeof cachesApi.keys === "function") {
+      cachesApi
+        .keys()
+        .then((keys) => Promise.all((keys || []).map((key) => cachesApi.delete(key))))
+        .catch(() => {});
+    }
+  } catch (_e) {
+    // Cache API may be unavailable.
+  }
+  try {
+    const idb = globalThis.indexedDB;
+    if (idb && typeof idb.databases === "function") {
+      idb
+        .databases()
+        .then((dbs) => {
+          for (const db of dbs || []) {
+            try {
+              if (db && db.name) idb.deleteDatabase(db.name);
+            } catch (_e) {
+              // Ignore delete failures.
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  } catch (_e) {
+    // IndexedDB may be unavailable.
+  }
+  return true;
+}
+
+async function clearTabPageData(tabIds) {
+  const results = [];
+  for (const tabId of tabIds) {
+    if (typeof tabId !== "number" || tabId < 0) continue;
+    try {
+      if (browser.tabs && typeof browser.tabs.executeScript === "function") {
+        const result = await browser.tabs.executeScript(tabId, { code: PAGE_WIPE_CODE });
+        results.push({ tabId, ok: true, result });
+      } else if (
+        browser.scripting &&
+        typeof browser.scripting.executeScript === "function"
+      ) {
+        const result = await browser.scripting.executeScript({
+          target: { tabId },
+          func: clearPageDataInPage,
+        });
+        results.push({ tabId, ok: true, result });
+      }
+    } catch (_e) {
+      results.push({ tabId, ok: false });
+    }
+  }
+  return results;
+}
+
+async function wipeSiteData(host) {
+  const tabs = await collectOpenTabsSafe();
+  const hostSet = new Set([host]);
+  const tabIds = [];
+  for (const tab of tabs) {
+    if (!tab || typeof tab.id !== "number" || tab.id < 0) continue;
+    const tabHost = tabHostOf(tab);
+    if (!tabHost) continue;
+    if (hostMatchesOrSubdomain(tabHost, host)) {
+      hostSet.add(tabHost);
+      tabIds.push(tab.id);
+    }
+  }
+  const hosts = Array.from(hostSet);
   await browser.browsingData.remove(
-    { hostnames: [host] },
+    { hostnames: hosts },
+    {
+      cookies: true,
+      localStorage: true,
+      indexedDB: true,
+      serviceWorkers: true,
+    }
+  );
+  const results = await clearTabPageData(tabIds);
+  return { hosts, results };
+}
+
+async function wipeOriginDataHosts(hosts) {
+  await browser.browsingData.remove(
+    { hostnames: hosts },
     {
       cookies: true,
       localStorage: true,
@@ -1169,7 +1461,7 @@ function mapDomainStatuses(res) {
   const dedupe = new Set();
   for (const st of statuses) {
     if (!st || typeof st !== "object") continue;
-    const domain = typeof st.domain === "string" ? st.domain.trim().toLowerCase() : "";
+    const domain = typeof st.domain === "string" ? st.domain.trim().toLowerCase().replace(/\.$/, "") : "";
     if (!domain || dedupe.has(domain)) continue;
     const overrideRaw =
       st.user_override != null
@@ -1178,21 +1470,44 @@ function mapDomainStatuses(res) {
           ? st.override_state
           : null;
     let state = "auto";
-    if (
-      typeof overrideRaw === "string" &&
-      (overrideRaw === "block" || overrideRaw === "cookieblock" || overrideRaw === "allow")
-    ) {
+    if (typeof overrideRaw === "string" && TRACKER_STATE_SET.has(overrideRaw)) {
       state = overrideRaw;
-    } else if (st.effective_state === "block" || st.effective_state === "cookieblock") {
-      state = st.effective_state;
     }
+    const effectiveRaw =
+      st.effective_state != null
+        ? st.effective_state
+        : st.effectiveState != null
+          ? st.effectiveState
+          : state !== "auto"
+            ? state
+            : "allow";
+    const effectiveState =
+      typeof effectiveRaw === "string" && TRACKER_STATE_SET.has(effectiveRaw)
+        ? effectiveRaw
+        : "allow";
     const rawSeen = st.seen_sites != null ? st.seen_sites : st.seenSites;
     const seenSites = Number.isFinite(Number(rawSeen))
       ? Math.max(0, Math.trunc(Number(rawSeen)))
       : 0;
-    if (seenSites === 0 && state === "auto") continue;
+    const sig = st.signals && typeof st.signals === "object" ? st.signals : {};
+    const signals = {
+      cookie_entropy: Boolean(sig.cookie_entropy),
+      set_cookie_entropy: Boolean(sig.set_cookie_entropy),
+      etag_reid: Boolean(sig.etag_reid),
+      query_id_entropy: Boolean(sig.query_id_entropy),
+      cname_cloaked: Boolean(sig.cname_cloaked),
+    };
+    const anySignal =
+      signals.cookie_entropy ||
+      signals.set_cookie_entropy ||
+      signals.etag_reid ||
+      signals.query_id_entropy ||
+      signals.cname_cloaked;
+    if (seenSites === 0 && state === "auto" && effectiveState === "allow" && !anySignal) {
+      continue;
+    }
     dedupe.add(domain);
-    out.push({ domain, state, seenSites });
+    out.push({ domain, state, effectiveState, seenSites, signals });
   }
   return out;
 }
@@ -1238,173 +1553,385 @@ async function buildState() {
     }
   }
   const statsSource = (coreState && coreState.stats) || lastStats || {};
+  const stats = formatStats(statsSource);
+  const domains = coreState ? mapDomainStatuses(coreState) : [];
+  const diagnostics = {
+    engine: ENGINE_NAME,
+    wasmReady: wasmReady === true,
+    schema: CONFIG_SCHEMA,
+    learnedDomains: stats.learnedTrackers,
+    statsSince: "session",
+    lastError: wasmReady ? null : sanitizeDiagError(wasmError),
+  };
   return {
     ready: wasmReady === true,
     error: wasmReady ? null : wasmError || null,
+    revision,
     host,
     isHttp,
     paused: Boolean(host && isHostMatchList(host, config.allowlist_hosts)),
     burnOnClose: Boolean(host && isHostMatchList(host, config.burn_on_close_hosts)),
     config: publicConfig(),
-    stats: formatStats(statsSource),
-    domains: coreState ? mapDomainStatuses(coreState) : [],
+    stats,
+    domains,
+    diagnostics,
   };
 }
 
-async function handleUpdateConfig(patch) {
-  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-    return errorEnvelope("invalid_config", "patch must be an object");
-  }
-  const clean = sanitizeConfigPatch(patch);
-  const next = buildConfig(config, clean);
-  if (JSON.stringify(next) !== JSON.stringify(config)) {
-    const previous = config;
-    config = next;
+function handleUpdateConfig(msg) {
+  return enqueueMutation(async () => {
+    const patch = msg && msg.patch;
+    if (!isPlainObject(patch)) {
+      return errorEnvelope("invalid_config", "patch must be an object");
+    }
+    if (msg.baseRevision !== undefined && msg.baseRevision !== null) {
+      if (typeof msg.baseRevision !== "number" || msg.baseRevision !== revision) {
+        return errorEnvelope("stale_revision", "Configuration changed; refresh and try again");
+      }
+    }
+    const clean = sanitizeConfigPatch(patch);
+    const next = buildConfig(config, clean);
+    if (JSON.stringify(next) === JSON.stringify(config)) {
+      return okEnvelope({
+        config: publicConfig(),
+        revision,
+        stats: formatStats(currentStats()),
+      });
+    }
+    return saveConfigCandidate(next, "Failed to save configuration");
+  });
+}
+
+function handleResetConfig(msg) {
+  return enqueueMutation(async () => {
+    const scope = msg && msg.scope !== undefined ? msg.scope : "settings";
+    if (scope !== "settings") {
+      return errorEnvelope("invalid_config", "Unsupported reset scope");
+    }
+    if (msg && msg.baseRevision !== undefined && msg.baseRevision !== null) {
+      if (typeof msg.baseRevision !== "number" || msg.baseRevision !== revision) {
+        return errorEnvelope("stale_revision", "Configuration changed; refresh and try again");
+      }
+    }
+    const next = buildConfig(DEFAULT_CONFIG_VALUES, {});
+    if (JSON.stringify(next) === JSON.stringify(config)) {
+      return okEnvelope({
+        config: publicConfig(),
+        revision,
+        stats: formatStats(currentStats()),
+      });
+    }
+    return saveConfigCandidate(next, "Failed to reset configuration");
+  });
+}
+
+function handleClearLearned() {
+  return enqueueMutation(async () => {
+    if (!wasmReady) {
+      return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
+    }
+    const res = shieldCallSync({ cmd: "clear_learned", now_ms: Date.now() });
+    if (!res || res.ok !== true) {
+      return errorEnvelope("wasm_error", (res && res.error) || "Failed to clear learned trackers");
+    }
+    if (res.stats) updateLastStats(res.stats);
+    const exp = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
+    if (exp && exp.ok === true && exp.stats) updateLastStats(exp.stats);
+    const snapshot = exp && exp.ok === true && exp.snapshot ? exp.snapshot : null;
+    const nextRevision = revision + 1;
     try {
-      await saveConfig();
+      if (snapshot) {
+        await storageSetSafe({ heuristicSnapshot: snapshot, revision: nextRevision });
+      } else {
+        await storageRemoveSafe("heuristicSnapshot");
+        await storageSetSafe({ revision: nextRevision });
+      }
     } catch (_e) {
-      config = previous;
-      rollbackWasmConfig();
-      return errorEnvelope("config_failed", "Failed to save configuration");
+      return errorEnvelope("config_failed", "Failed to save learned state");
+    }
+    storedSnapshot = snapshot;
+    revision = nextRevision;
+    return okEnvelope({ stats: formatStats(currentStats()), revision });
+  });
+}
+
+function handleResetStats() {
+  return enqueueMutation(async () => {
+    if (!wasmReady) {
+      return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
+    }
+    const res = shieldCallSync({ cmd: "reset_stats" });
+    if (!res || res.ok !== true) {
+      return errorEnvelope("wasm_error", (res && res.error) || "Failed to reset statistics");
+    }
+    lastStats = res.stats && typeof res.stats === "object" ? res.stats : null;
+    return okEnvelope({ stats: formatStats(lastStats), revision });
+  });
+}
+
+function handleExportSettings() {
+  return enqueueMutation(async () => {
+    const backup = {
+      schema: BACKUP_SCHEMA,
+      config: publicConfig(),
+      exportedAt: new Date().toISOString(),
+    };
+    return okEnvelope({ backup, json: JSON.stringify(backup) });
+  });
+}
+
+function validateImportedBackup(raw) {
+  if (!isPlainObject(raw)) return null;
+  for (const key of Object.keys(raw)) {
+    if (key !== "schema" && key !== "config" && key !== "exportedAt") return null;
+  }
+  if (raw.schema !== BACKUP_SCHEMA) return null;
+  if (!isPlainObject(raw.config)) return null;
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "exportedAt") &&
+    typeof raw.exportedAt !== "string" &&
+    typeof raw.exportedAt !== "number"
+  ) {
+    return null;
+  }
+  const cfg = raw.config;
+  const allowed = new Set(["schema", ...BOOLEAN_CONFIG_KEYS, ...NUMBER_CONFIG_KEYS, ...LIST_CONFIG_KEYS]);
+  const clean = {};
+  for (const key of Object.keys(cfg)) {
+    if (!allowed.has(key)) return null;
+    const value = cfg[key];
+    if (key === "schema") {
+      if (value !== CONFIG_SCHEMA) return null;
+      continue;
+    }
+    if (BOOLEAN_CONFIG_KEYS.includes(key)) {
+      if (typeof value !== "boolean") return null;
+      clean[key] = value;
+      continue;
+    }
+    if (NUMBER_CONFIG_KEYS.includes(key)) {
+      if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) {
+        return null;
+      }
+      const spec = NUMBER_CONFIG_SPEC[key];
+      if (value < spec.min || value > spec.max) return null;
+      clean[key] = value;
+      continue;
+    }
+    if (LIST_CONFIG_KEYS.includes(key)) {
+      if (!Array.isArray(value)) return null;
+      for (const entry of value) {
+        if (typeof entry !== "string") return null;
+        if (!normalizeHostname(entry)) return null;
+      }
+      clean[key] = normalizeHostList(value);
     }
   }
-  return okEnvelope({ config: publicConfig() });
+  return buildConfig(DEFAULT_CONFIG_VALUES, clean);
 }
 
-async function handleResetConfig() {
-  const previous = config;
-  config = buildConfig(DEFAULT_CONFIG_VALUES, {});
-  try {
-    await saveConfig();
-  } catch (_e) {
-    config = previous;
-    rollbackWasmConfig();
-    return errorEnvelope("config_failed", "Failed to reset configuration");
-  }
-  return okEnvelope({ config: publicConfig() });
+function handleImportSettings(msg) {
+  return enqueueMutation(async () => {
+    let raw = null;
+    if (msg && msg.backup !== undefined) {
+      if (isPlainObject(msg.backup)) {
+        raw = msg.backup;
+      } else if (typeof msg.backup === "string") {
+        try {
+          raw = JSON.parse(msg.backup);
+        } catch (_e) {
+          raw = null;
+        }
+      }
+    } else if (msg && typeof msg.json === "string") {
+      try {
+        raw = JSON.parse(msg.json);
+      } catch (_e) {
+        raw = null;
+      }
+    } else if (msg && isPlainObject(msg.json)) {
+      raw = msg.json;
+    }
+    const next = validateImportedBackup(raw);
+    if (!next) {
+      return errorEnvelope("invalid_backup", "Settings backup is invalid or incompatible");
+    }
+    if (JSON.stringify(next) === JSON.stringify(config)) {
+      return okEnvelope({
+        config: publicConfig(),
+        revision,
+        stats: formatStats(currentStats()),
+      });
+    }
+    return saveConfigCandidate(next, "Failed to import settings");
+  });
 }
 
-async function handleSiteAction(msg) {
-  const action = typeof msg.action === "string" ? msg.action : "";
-  if (action === "clearCache") {
-    try {
-      await clearCacheAndReload();
-      return okEnvelope({ ok: true });
-    } catch (err) {
+function handleSetDomainOverride(msg) {
+  return enqueueMutation(async () => {
+    const domain = normalizeHostname(msg && msg.domain);
+    if (!domain) return errorEnvelope("invalid_domain", "A valid domain is required");
+    const state = msg && msg.state;
+    if (
+      typeof state !== "string" ||
+      (state !== "auto" && !TRACKER_STATE_SET.has(state))
+    ) {
+      return errorEnvelope("invalid_state", "Invalid override state");
+    }
+    if (!wasmReady) {
+      return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
+    }
+    let previousSnapshot = null;
+    const before = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
+    if (before && before.ok === true && before.snapshot) {
+      previousSnapshot = before.snapshot;
+    }
+    const res = shieldCallSync({
+      cmd: "set_domain_override",
+      domain,
+      state: state === "auto" ? null : state,
+      now_ms: Date.now(),
+    });
+    if (!res || res.ok !== true) {
       return errorEnvelope(
-        "clear_failed",
-        err && err.message ? String(err.message) : "Failed to clear cache"
+        "wasm_error",
+        (res && res.error) || "Failed to update domain override"
       );
     }
-  }
-  if (action !== "pause" && action !== "resume" && action !== "wipe") {
-    return errorEnvelope("site_failed", "Unknown site action");
-  }
-  const host = normalizeHostname(msg.host);
-  if (!host) return errorEnvelope("invalid_host", "A valid host is required");
-
-  if (action === "pause") {
-    const list = normalizeHostList([...config.allowlist_hosts, host]);
-    const next = buildConfig(config, { allowlist_hosts: list });
-    if (JSON.stringify(next) !== JSON.stringify(config)) {
-      const previous = config;
-      config = next;
-      try {
-        await saveConfig();
-      } catch (_e) {
-        config = previous;
-        rollbackWasmConfig();
-        return errorEnvelope("config_failed", "Failed to save configuration");
+    if (res.stats) updateLastStats(res.stats);
+    addSeenDomain(domain);
+    const exp = shieldCallSync({ cmd: "export_state", now_ms: Date.now() });
+    if (!exp || exp.ok !== true) {
+      if (previousSnapshot) {
+        shieldCallSync({ cmd: "import_state", snapshot: previousSnapshot, now_ms: Date.now() });
       }
+      return errorEnvelope("wasm_error", (exp && exp.error) || "Failed to export state");
     }
-    return okEnvelope({ ok: true });
-  }
-
-  if (action === "resume") {
-    const list = config.allowlist_hosts.filter(
-      (entry) => !(entry === host || host.endsWith(`.${entry}`))
-    );
-    const next = buildConfig(config, { allowlist_hosts: normalizeHostList(list) });
-    if (JSON.stringify(next) !== JSON.stringify(config)) {
-      const previous = config;
-      config = next;
-      try {
-        await saveConfig();
-      } catch (_e) {
-        config = previous;
-        rollbackWasmConfig();
-        return errorEnvelope("config_failed", "Failed to save configuration");
+    if (exp.stats) updateLastStats(exp.stats);
+    const previousRevision = revision;
+    const nextRevision = previousRevision + 1;
+    try {
+      if (exp.snapshot) {
+        await storageSetSafe({ heuristicSnapshot: exp.snapshot, revision: nextRevision });
+        storedSnapshot = exp.snapshot;
+      } else {
+        await storageSetSafe({ revision: nextRevision });
       }
+    } catch (_e) {
+      if (revision === previousRevision && previousSnapshot) {
+        shieldCallSync({ cmd: "import_state", snapshot: previousSnapshot, now_ms: Date.now() });
+      }
+      return errorEnvelope("config_failed", "Failed to save domain override");
     }
-    return okEnvelope({ ok: true });
-  }
-
-  try {
-    await wipeOriginData(host);
-    return okEnvelope({ ok: true });
-  } catch (err) {
-    return errorEnvelope(
-      "wipe_failed",
-      err && err.message ? String(err.message) : "Failed to clear site data"
-    );
-  }
+    revision = nextRevision;
+    const domains = getDomainsFromCore();
+    return okEnvelope({
+      domains,
+      stats: formatStats(currentStats()),
+      revision,
+    });
+  });
 }
 
-async function handleSetDomainOverride(domain, state) {
-  const d = normalizeHostname(domain);
-  if (!d) return errorEnvelope("invalid_domain", "A valid domain is required");
-  if (
-    typeof state !== "string" ||
-    !["auto", "block", "cookieblock", "allow"].includes(state)
-  ) {
-    return errorEnvelope("invalid_state", "Invalid override state");
+function handleSiteAction(msg) {
+  const action = typeof (msg && msg.action) === "string" ? msg.action : "";
+  if (action === "clearCache") {
+    return enqueueMutation(async () => {
+      try {
+        await clearCacheAndReload();
+        return okEnvelope({ ok: true });
+      } catch (err) {
+        return errorEnvelope(
+          "clear_failed",
+          err && err.message ? String(err.message) : "Failed to clear cache"
+        );
+      }
+    });
   }
-  if (!wasmReady) {
-    return errorEnvelope("not_ready", wasmError || "Protection engine is not ready");
+  if (action === "wipe") {
+    const host = normalizeHostname(msg && msg.host);
+    if (!host) {
+      return Promise.resolve(errorEnvelope("invalid_host", "A valid host is required"));
+    }
+    return enqueueMutation(async () => {
+      try {
+        const result = await wipeSiteData(host);
+        return okEnvelope({ ok: true, hosts: result.hosts.length, results: result.results });
+      } catch (err) {
+        return errorEnvelope(
+          "wipe_failed",
+          err && err.message ? String(err.message) : "Failed to clear site data"
+        );
+      }
+    });
   }
-  const res = shieldCallSync({
-    cmd: "set_domain_override",
-    domain: d,
-    state: state === "auto" ? null : state,
-    now_ms: Date.now(),
-  });
-  if (!res || res.ok !== true) {
-    return errorEnvelope(
-      "wasm_error",
-      (res && res.error) || "Failed to update domain override"
-    );
+  if (action === "pause" || action === "resume") {
+    const host = normalizeHostname(msg && msg.host);
+    if (!host) {
+      return Promise.resolve(errorEnvelope("invalid_host", "A valid host is required"));
+    }
+    return enqueueMutation(async () => {
+      let next;
+      if (action === "pause") {
+        const list = normalizeHostList([...config.allowlist_hosts, host]);
+        next = buildConfig(config, { allowlist_hosts: list });
+      } else {
+        const list = config.allowlist_hosts.filter(
+          (entry) => !(entry === host || host.endsWith(`.${entry}`))
+        );
+        next = buildConfig(config, { allowlist_hosts: normalizeHostList(list) });
+      }
+      if (JSON.stringify(next) === JSON.stringify(config)) {
+        return okEnvelope({
+          ok: true,
+          config: publicConfig(),
+          revision,
+          stats: formatStats(currentStats()),
+        });
+      }
+      const saved = await saveConfigCandidate(next, "Failed to save configuration");
+      if (!saved.ok) return saved;
+      return okEnvelope({
+        ok: true,
+        config: publicConfig(),
+        revision,
+        stats: formatStats(currentStats()),
+      });
+    });
   }
-  if (res.stats) updateLastStats(res.stats);
-  addSeenDomain(d);
-  persistSnapshot();
-  return okEnvelope({ domains: getDomainsFromCore() });
+  return Promise.resolve(errorEnvelope("site_failed", "Unknown site action"));
 }
 
 async function handleRetry() {
-  if (typeof initShieldWasm === "function" && typeof initShieldWasm.reset === "function") {
-    try {
-      initShieldWasm.reset();
-    } catch (_e) {
-      // Ignore reset failures; reload below still retries.
-    }
-  }
+  resetBridgeGeneration();
   initPromise = beginInit();
   await initPromise;
   return buildState();
 }
 
 async function handleMessage(msg) {
+  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
+    return errorEnvelope("invalid_message", "Message must be an object with a type");
+  }
   switch (msg.type) {
     case "getState":
       return okEnvelope(await buildState());
     case "updateConfig":
-      return handleUpdateConfig(msg.patch);
+      return handleUpdateConfig(msg);
     case "resetConfig":
-      return handleResetConfig();
+      return handleResetConfig(msg);
+    case "clearLearned":
+      return handleClearLearned();
+    case "resetStats":
+      return handleResetStats();
+    case "exportSettings":
+      return handleExportSettings();
+    case "importSettings":
+      return handleImportSettings(msg);
     case "site":
       return handleSiteAction(msg);
     case "setDomainOverride":
-      return handleSetDomainOverride(msg.domain, msg.state);
+      return handleSetDomainOverride(msg);
     case "retry":
       return okEnvelope(await handleRetry());
     default:
@@ -1431,14 +1958,43 @@ async function restoreOpenTabs() {
   }
 }
 
-async function bootstrap() {
-  try {
-    await configLoadedPromise;
-  } catch (_e) {
-    // Defaults remain usable.
+async function handleTabRemoved(tabId) {
+  const closedHost = tabHosts.get(tabId) || hostOf(tabUrls.get(tabId) || "");
+  tabUrls.delete(tabId);
+  tabThirdParties.delete(tabId);
+  tabHosts.delete(tabId);
+  tabActionCount.delete(tabId);
+  if (!closedHost) return;
+  const matchingEntries = config.burn_on_close_hosts.filter((entry) =>
+    hostMatchesOrSubdomain(closedHost, entry)
+  );
+  if (matchingEntries.length === 0) return;
+  const remainingHosts = [];
+  for (const [id, host] of tabHosts.entries()) {
+    if (id !== tabId && host) remainingHosts.push(host);
   }
+  const entriesToWipe = [];
+  for (const entry of matchingEntries) {
+    const stillOpen = remainingHosts.some((host) => hostMatchesOrSubdomain(host, entry));
+    if (!stillOpen && !entriesToWipe.includes(entry)) entriesToWipe.push(entry);
+  }
+  if (entriesToWipe.length === 0) return;
+  const hosts = [];
+  for (const entry of entriesToWipe) {
+    if (!hosts.includes(entry)) hosts.push(entry);
+  }
+  if (!hosts.includes(closedHost)) hosts.push(closedHost);
+  try {
+    await wipeOriginDataHosts(hosts);
+  } catch (_e) {
+    // Best-effort burn-on-close wipe.
+  }
+}
+
+async function bootstrap() {
   await Promise.all([
     restoreOpenTabs().catch(() => {}),
+    configLoadedPromise.catch(() => {}),
     initPromise ? initPromise.catch(() => {}) : Promise.resolve(),
   ]);
   await setupContextMenus().catch(() => {});
@@ -1471,62 +2027,84 @@ addEventListenerSafe(browser.commands && browser.commands.onCommand, (command) =
   }
 });
 
-addEventListenerSafe(browser.tabs && browser.tabs.onUpdated, (tabId, changeInfo) => {
+addEventListenerSafe(browser.tabs && browser.tabs.onUpdated, (tabId, changeInfo, tab) => {
   if (typeof tabId !== "number" || !changeInfo) return;
-  if (typeof changeInfo.url === "string" && changeInfo.url) {
-    if (isHttpUrl(changeInfo.url)) {
-      tabUrls.set(tabId, changeInfo.url);
-      tabHosts.set(tabId, hostOf(changeInfo.url));
-      refreshTabBadge(tabId, changeInfo.url);
-    } else {
-      tabUrls.delete(tabId);
-      tabHosts.delete(tabId);
-      tabThirdParties.delete(tabId);
-      tabActionCount.delete(tabId);
-      refreshTabBadge(tabId, "");
-    }
+  let url = typeof changeInfo.url === "string" && changeInfo.url ? changeInfo.url : "";
+  if (!url && tab && typeof tab.url === "string" && tab.url) {
+    url = tab.url;
+  }
+  if (!url) return;
+  if (isHttpUrl(url)) {
+    tabUrls.set(tabId, url);
+    tabHosts.set(tabId, hostOf(url));
+    refreshTabBadge(tabId, url);
+  } else {
+    tabUrls.delete(tabId);
+    tabHosts.delete(tabId);
+    tabThirdParties.delete(tabId);
+    tabActionCount.delete(tabId);
+    refreshTabBadge(tabId, "");
   }
 });
 
 addEventListenerSafe(browser.tabs && browser.tabs.onActivated, (activeInfo) => {
   if (!activeInfo || typeof activeInfo.tabId !== "number") return;
-  refreshTabBadge(activeInfo.tabId);
+  const tabId = activeInfo.tabId;
+  const refresh = async () => {
+    let url = tabUrls.get(tabId) || "";
+    try {
+      if (browser.tabs && typeof browser.tabs.get === "function") {
+        const tab = await browser.tabs.get(tabId);
+        if (tab && typeof tab.url === "string" && tab.url) {
+          url = tab.url;
+          if (isHttpUrl(url)) {
+            tabUrls.set(tabId, url);
+            tabHosts.set(tabId, hostOf(url));
+          } else {
+            tabUrls.delete(tabId);
+            tabHosts.delete(tabId);
+            tabThirdParties.delete(tabId);
+            tabActionCount.delete(tabId);
+          }
+        }
+      }
+    } catch (_e) {
+      // Tab may have closed before lookup.
+    }
+    refreshTabBadge(tabId, url);
+  };
+  refresh().catch(() => {});
 });
 
-addEventListenerSafe(browser.tabs && browser.tabs.onRemoved, async (tabId) => {
-  const closedHost = tabHosts.get(tabId) || "";
-  tabUrls.delete(tabId);
-  tabThirdParties.delete(tabId);
-  tabHosts.delete(tabId);
-  tabActionCount.delete(tabId);
-  if (!closedHost) return;
-  if (!isHostMatchList(closedHost, config.burn_on_close_hosts)) return;
-  let stillOpen = false;
-  for (const host of tabHosts.values()) {
-    if (host === closedHost) {
-      stillOpen = true;
-      break;
-    }
-  }
-  if (stillOpen) return;
-  try {
-    await wipeOriginData(closedHost);
-  } catch (_e) {
-    // Best-effort burn-on-close wipe.
-  }
+addEventListenerSafe(browser.tabs && browser.tabs.onRemoved, (tabId) => {
+  handleTabRemoved(tabId).catch(() => {});
 });
 
 addEventListenerSafe(browser.storage && browser.storage.onChanged, (changes, areaName) => {
   if (areaName && areaName !== "local") return;
-  if (!changes || !changes.config || !changes.config.newValue) return;
+  if (storageWriteDepth > 0) return;
+  if (!changes || typeof changes !== "object") return;
+  if (!changes.config) return;
   const migrated = migrateConfig(changes.config.newValue);
-  if (JSON.stringify(migrated) === JSON.stringify(config)) return;
-  config = migrated;
-  if (wasmReady) {
-    const res = shieldCallSync({ cmd: "update_config", config: coreConfig() });
-    if (res && res.ok === true) updateLastStats(res.stats);
-  }
-  refreshAllBadges();
+  const storedRev =
+    changes.revision &&
+    typeof changes.revision.newValue === "number" &&
+    Number.isFinite(changes.revision.newValue) &&
+    changes.revision.newValue >= 0
+      ? Math.trunc(changes.revision.newValue)
+      : null;
+  enqueueMutation(async () => {
+    if (JSON.stringify(migrated) === JSON.stringify(config)) return;
+    let nextRevision = revision + 1;
+    if (storedRev !== null && storedRev > revision) nextRevision = storedRev;
+    if (wasmReady) {
+      const res = shieldCallSync({ cmd: "update_config", config: coreConfigOf(migrated) });
+      if (res && res.ok === true && res.stats) updateLastStats(res.stats);
+    }
+    config = migrated;
+    revision = nextRevision;
+    await refreshAllBadges();
+  }).catch(() => {});
 });
 
 browser.runtime.onMessage.addListener((msg) => {
