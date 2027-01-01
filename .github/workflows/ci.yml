@@ -76,6 +76,9 @@ jobs:
       - name: Lint JS
         run: npm run lint
 
+      - name: Lint extension manifest and sources
+        run: npm run lint:ext
+
       - name: Run JS tests
         run: npm test
 
@@ -85,13 +88,14 @@ jobs:
       - name: Check artifact sizes
         run: bash scripts/check-sizes.sh
 
-      - name: Syntax-check shell and Python scripts
+      - name: Syntax-check shell, Python and Node scripts
         run: |
           bash -n scripts/*.sh
           python3 -m py_compile scripts/*.py
+          for f in scripts/*.mjs; do node --check "$f"; done
 
       - name: Benchmark WASM latency
-        run: node scripts/bench-latency.mjs
+        run: node scripts/bench-latency.mjs --n 1000 --json > docs/benchmarks/latency.json
 
       - name: Generate benchmark charts
         run: npm run charts
@@ -103,8 +107,15 @@ jobs:
           path: extensions/zen-shield-ext/dist/zen-shield@neonbrowser.org.xpi
           if-no-files-found: error
 
+      - name: Upload benchmark charts
+        uses: actions/upload-artifact@v4
+        with:
+          name: charts
+          path: docs/assets/bench-*.svg
+          if-no-files-found: error
+
   smoke:
-    name: Headless Firefox Extension Smoke
+    name: Headless Firefox Extension Smoke & E2E
     runs-on: ubuntu-latest
     needs: js
     steps:
@@ -129,3 +140,6 @@ jobs:
 
       - name: Run headless extension smoke test
         run: python3 scripts/smoke-zen.py --browser firefox
+
+      - name: Run headless extension E2E tests
+        run: python3 scripts/e2e-zen.py --browser firefox

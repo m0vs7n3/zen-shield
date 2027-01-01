@@ -8,18 +8,17 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981.svg" alt="Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/version-1.0.0-34d399.svg" alt="version 1.0.0" />
   <img src="https://img.shields.io/badge/Rust-%E2%86%92%20WASM-extension-06b6d4.svg" alt="Rust to WASM extension" />
   <img src="https://img.shields.io/badge/Manifest-V2-34d399.svg" alt="Manifest V2" />
   <img src="https://img.shields.io/badge/telemetry-none-6366f1.svg" alt="No telemetry" />
 </p>
 
-**zen-shield** is a small MV2 WebExtension backed by a Rust → WebAssembly privacy engine where **every privacy and security feature has its own switch**. It cleans tracking URLs, learns trackers from cookies/query IDs/ETags/CNAME, guards LAN and DNS-rebinding targets, trims cross-origin referrers, sends Global Privacy Control, and gives you real site-data controls — all locally, with no telemetry, no native host and no injected content scripts.
-
----
+**zen-shield** is a small MV2 WebExtension backed by a Rust → WebAssembly privacy engine where **every privacy and security feature has its own switch**. It cleans tracking URLs, learns trackers from cookies/query IDs/ETags/known CNAME cloaks, guards LAN and DNS-rebinding targets, trims cross-origin referrers, sends Global Privacy Control, and gives you real site-data controls — all locally, with no telemetry, no native host and no injected content scripts.
 
 ## Features
 
-| Group | Setting | Key | Default |
+| Group | Setting / control | Key | Default |
 |---|---|---|---|
 | Protection | Protection enabled (master) | `enabled` | on |
 | URL cleaning | Clean URLs (module) | `url_cleaner_enabled` | on |
@@ -29,7 +28,7 @@
 | | Learn from cookies & Set-Cookie | `heuristic_learn_cookies` | on |
 | | Learn from query IDs | `heuristic_learn_query_ids` | on |
 | | Learn from ETag re-identification | `heuristic_learn_etags` | on |
-| | Learn from CNAME cloaking | `heuristic_learn_cname` | on |
+| | Learn from detected CNAME cloaking | `heuristic_learn_cname` | on |
 | | Promote after N sites (2–5) | `tracking_threshold` | 3 |
 | | Strictly block learned trackers | `strict_block_learned` | off |
 | | Block cookies for cookie-blocked domains | `cookie_protection_enabled` | on |
@@ -40,15 +39,26 @@
 | | DNS lookup wait (10–250 ms) | `dns_timeout_ms` | 25 |
 | Headers | Send Global Privacy Control (`Sec-GPC: 1`) | `gpc_enabled` | on |
 | | Trim cross-origin Referer to origin | `referer_trim_enabled` | on |
-| Overview | Pause/Resume on this site | `allowlist_hosts` | — |
-| | Clear site data (cookies, localStorage, IndexedDB, serviceWorkers) | — | — |
-| | Burn on close (clear when last tab closes) | `burn_on_close_hosts` | off |
+| Overview | Pause / Resume on this site | `allowlist_hosts` | — |
+| | Clear site data (cookies, local storage, IndexedDB, service workers) | — | — |
+| | Burn on close (clear when the last matching tab closes) | `burn_on_close_hosts` | off |
 | | Domain rules: Auto / Allow / Block cookies / Block | — | Auto |
+| | Domain search + filter chips (All / Manual / Blocked) + inline "Why" | — | — |
+| | Reset stats (session counters) | — | — |
+| | Reset learned (clears learned tracker data, keeps manual rules) | — | — |
 | | Clear cache & reload (`F9`, or header button) | — | — |
 | | Copy clean URL (link/page context menu) | — | — |
-| Settings | Reset all settings to defaults | — | — |
+| Settings | Sites lists: paused sites + burn-on-close sites (add/remove) | `allowlist_hosts`, `burn_on_close_hosts` | empty |
+| | Export settings (JSON) / Import settings (validated, atomic) | — | — |
+| | Copy diagnostics (counts/versions only, never hosts or URLs) | — | — |
+| | Reset all settings (settings + sites lists; learned data kept) | — | — |
 
-The popup has two tabs: **Overview** (current site, real stats, domain rules) and **Settings** (every module is independently configurable; sub-options disable with a visible reason when their parent is off). Settings are stored in `browser.storage.local` with schema validation and migration.
+The popup is 360 px wide with a sticky header and tabs and scrolls inside a 600 px maximum height. It has two tabs:
+
+- **Overview** — current site card (pause, clear site data with inline confirmation, burn on close), session stats (Blocked, Cookie-blocked, URLs cleaned, Learned trackers) with Reset stats / Reset learned, and a searchable domain list with filter chips, manual-rule state, effective state and a short "Why" explanation.
+- **Settings** — grouped cards for every config key (sub-options disable with a visible reason when their parent is off), **Sites** (paused and burn-on-close lists), **Backup & diagnostics** (export/import settings, copy diagnostics), and **Reset all settings**.
+
+Settings are stored in `browser.storage.local` with schema validation and migration. All mutations (settings, domain rules, lists, resets, imports) are serialized through a single revisioned queue; the popup sends its base revision so stale writes fail cleanly and refresh instead of overwriting newer state.
 
 **What zen-shield is not:** there is no ad-block list engine, no UA/client-hints spoofing, no canvas noise, no injected content scripts, no remote rule updates, no accounts, no sync.
 
@@ -56,7 +66,7 @@ The popup has two tabs: **Overview** (current site, real stats, domain rules) an
 
 ### Requirements
 
-- Zen Browser 1.28b (tested) or Firefox 115+
+- Zen Browser 1.28b (tested) or Firefox 115+ (ESR tested in CI)
 - From a clone: Rust stable with the `wasm32-unknown-unknown` target, Node.js ≥ 20.19, Python 3, Chromium for visual regeneration
 
 ### Build
@@ -69,10 +79,12 @@ bash scripts/package-shield.sh
 ### Load in Zen / Firefox
 
 **A. Temporary (simplest, lasts until restart):**
+
 1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**
 2. Pick `extensions/zen-shield-ext/manifest.json` or the built XPI.
 
 **B. Persistent in a local profile (unsigned):**
+
 1. Copy `zen-shield@neonbrowser.org.xpi` into `<profile>/extensions/`.
 2. Add both lines to `<profile>/user.js` and restart:
 
@@ -82,6 +94,10 @@ user_pref("extensions.autoDisableScopes", 0);
 ```
 
 `autoDisableScopes=0` is required: without it Zen/Firefox sideloads locally copied XPIs as disabled. Both prefs weaken add-on signature enforcement for that whole profile — use a dedicated profile if that matters. Release-channel Firefox ignores them; Zen and Firefox ESR/Dev/Nightly honour them. No Mozilla-signed build is published here yet.
+
+> **Unsigned caveat:** this repository ships an unsigned local build. For a normal release install without weakening signature enforcement, sign it unlisted through AMO (see [AMO readiness](#amo-readiness)).
+>
+> **`file://` URLs:** local files are not filtered unless you explicitly opt in by granting zen-shield access to file URLs in the extension's Add-ons Manager permissions (Firefox 153+ / Zen exposes this per-extension toggle). `http://` and `https://` traffic is covered by `<all_urls>` without extra steps.
 
 ## Architecture
 
@@ -93,9 +109,42 @@ More detail: [docs/ZEN_SHIELD_ARCHITECTURE.md](docs/ZEN_SHIELD_ARCHITECTURE.md).
 
 ## Honest limits
 
-- The LAN/DNS guard is a WebExtension filter, not a firewall. A first-seen hostname with no cached DNS answer cannot be blocked: the guard waits up to `dns_timeout_ms` (25 ms default, single-flight), fails open, and blocks later requests once the answer is cached (positive 5 min, negative 60 s). Direct address-bar navigation to private addresses is allowed; main-frame checks apply when the browser reports a public initiator.
-- CNAME-cloaking detection uses a short built-in suffix list (best effort). URL cleaning and tracker learning are heuristics — use **Pause on this site** if a site breaks.
-- WASM init is bounded at 2 s; if it fails, requests pass through unchanged and the popup shows "Protection unavailable — Retry".
+- **CNAME cloaking uses a curated static suffix list.** Detection matches known cloaking suffixes; it does not guess arbitrary CNAMEs or perform live DNS CNAME-chain analysis. When a known cloak is detected and "Learn from detected CNAME cloaking" is on, zen-shield learns the tracker's canonical eTLD+1 (not the first-party victim site); with learning off it still blocks the detected cloak. Unknown cloaking setups can be missed.
+- **DNS/LAN guard is a WebExtension filter, not a firewall.** A first-seen hostname with no cached answer cannot be blocked: the guard waits up to `dns_timeout_ms` (25 ms default, single-flight), fails open, and blocks later requests once the answer is cached (positive 5 min, negative 60 s). Timed-out or failed lookups are not negatively cached, so the next request retries. Direct address-bar navigation to private addresses is allowed; main-frame checks apply to requests with a public initiator; LAN blocking covers private/reserved IPv4 and IPv6 forms including NAT64 and 6to4.
+- **Site data wipe is best effort.** "Clear site data" removes cookies, localStorage and IndexedDB, service workers via `browsingData.remove` for the host and matching open-tab subdomains, then attempts script-based cleanup of localStorage, sessionStorage, Cache API and IndexedDB on currently open matching tabs. Cache API/OPFS entries on closed tabs and non-scriptable pages are not guaranteed to be cleared. "Clear cookies & storage" is not a promise to erase every browser cache.
+- **No ad-block lists, no fingerprint spoofing, no content scripts.** URL cleaning and tracker learning are heuristics — use **Pause on this site** (or the Sites list) if a site breaks.
+- **Main-frame Block cancels navigation.** A domain with effective state Block cancels main-frame navigations to that host; allowlisted main-frame targets skip all shield actions.
+- **WASM init is bounded at 2 s**; if it fails, requests pass through unchanged and the popup shows "Protection unavailable — Retry". A corrupt or oversized stored snapshot is dropped and init retries without it.
+- **Unsigned local install.** Persistent local loading requires weakening signature enforcement for that profile; use temporary loading or AMO signing for everyday use.
+
+## AMO readiness
+
+- **Manifest v1.0.0** includes `browser_specific_settings.gecko.data_collection_permissions.required: ["none"]` and a strict CSP (`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`).
+- **Lint:** `npm run lint:ext` (`web-ext lint --source-dir extensions/zen-shield-ext --ignore-files dist/** zen_shield.wasm`) reports zero errors and zero warnings.
+- **Unlisted signing** (needs your own AMO API credentials; no keys or secrets are stored in this repo):
+
+  ```sh
+  npx web-ext sign \
+    --source-dir extensions/zen-shield-ext \
+    --artifacts-dir web-ext-artifacts \
+    --ignore-files 'dist/**' \
+    --channel=unlisted \
+    --api-key "$AMO_JWT_ISSUER" \
+    --api-secret "$AMO_JWT_SECRET"
+  ```
+
+  Sign after `bash scripts/package-shield.sh` has produced `zen_shield.wasm` in the extension directory. `--ignore-files 'dist/**'` keeps the local build directory out of the submitted package.
+- **Source submission:** `web-ext lint` and the signed source archive can be produced from a clean checkout; see [Reproducible build](#reproducible-build) for the WASM toolchain and commands.
+
+### Reproducible build
+
+```sh
+cargo build -p zen-shield-wasm --target wasm32-unknown-unknown --profile wasm-release
+cp target/wasm32-unknown-unknown/wasm-release/zen_shield_wasm.wasm extensions/zen-shield-ext/zen_shield.wasm
+bash scripts/package-shield.sh
+```
+
+`scripts/package-shield.sh` performs the same build and copies the WASM before zipping `manifest.json`, `icon.svg`, `wasm_bridge.js`, `background.js`, `popup.html`, `popup.css`, `popup.js` and `zen_shield.wasm` into `zen-shield@neonbrowser.org.xpi`. The WASM is built with the pinned workspace `Cargo.lock` and no network beyond crates.io; `zen-shield-core` has `#![forbid(unsafe_code)]`, no regex crate, and the WASM budget is ≤ 230 KiB.
 
 ## Benchmarks
 
@@ -111,12 +160,12 @@ Raw data lives in `docs/benchmarks/latency.json`; charts are generated by `npm r
 
 | Case | avg | p50 | p95 |
 |---|---:|---:|---:|
-| Request · clean tracking URL | 10.73 µs | 11.29 µs | 15.79 µs |
-| Request · plain allow (fast path) | 3.83 µs | 3.71 µs | 4.42 µs |
-| Before send headers | 10.04 µs | 9.42 µs | 11.38 µs |
-| Headers received | 8.40 µs | 8.25 µs | 9.38 µs |
-| Clean-URL command | 5.34 µs | 5.12 µs | 6.46 µs |
-| DNS resolved · rebinding block | 4.57 µs | 4.25 µs | 6.67 µs |
+| Request · clean tracking URL | 13.38 µs | 12.06 µs | 16.54 µs |
+| Request · plain allow (fast path) | 7.54 µs | 8.29 µs | 11.48 µs |
+| Before send headers | 10.07 µs | 9.81 µs | 12.18 µs |
+| Headers received | 13.28 µs | 15.39 µs | 16.63 µs |
+| Clean-URL command | 6.69 µs | 5.02 µs | 10.08 µs |
+| DNS resolved · rebinding block | 4.46 µs | 4.13 µs | 6.19 µs |
 
 ### Shipping footprint
 
@@ -126,9 +175,16 @@ Raw data lives in `docs/benchmarks/latency.json`; charts are generated by `npm r
 
 | Artifact | Size | Notes |
 |---|---:|---|
-| `zen_shield.wasm` | see `bash scripts/check-sizes.sh` | budget ≤ 230 KiB |
+| `zen_shield.wasm` | 216.8 KiB (222,009 B) | budget ≤ 230 KiB |
 | `zen-shield@neonbrowser.org.xpi` | see `bash scripts/check-sizes.sh` | extension + WASM + popup |
 | native host / telemetry | **0 B** | none |
+
+## Security & privacy
+
+- Everything runs locally. The only network helper is `browser.dns.resolve()` for hostnames the browser itself requests. Zero telemetry, zero remote config.
+- **Permissions:** `webRequest`, `webRequestBlocking`, `dns`, `tabs`, `storage`, `browsingData`, `clipboardWrite`, `contextMenus`, `<all_urls>` (required for WebRequest filtering). `tabs` is used for the current tab's URL/host, open-tab lookup for site wipes/burn-on-close and reload; `clipboardWrite` is used by "Copy diagnostics" (and "Copy clean URL" copies from the context menu). No content scripts, no `notifications`, no `nativeMessaging`, no `experiment_apis`. See [SECURITY.md](SECURITY.md).
+- Heuristic state stores domains/timestamps locally (bounded: 500 domains, 100 first parties each, 30-day TTL, LRU-bounded ETag index 2048); no page URLs or browsing history are stored. Config lives in `browser.storage.local`. Exported settings contain config only (no learner/snapshot). Diagnostics contain counts, versions, engine status and last error only — never domains, hosts or URLs.
+- Report vulnerabilities privately per [SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).
 
 ## Verify
 
@@ -136,33 +192,36 @@ Raw data lives in `docs/benchmarks/latency.json`; charts are generated by `npm r
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-npm ci && npm run lint && npm test
+npm ci && npm run lint && npm run lint:ext && npm test
 bash scripts/package-shield.sh
 bash scripts/check-sizes.sh
 python3 -m py_compile scripts/*.py
 bash -n scripts/*.sh
-node scripts/bench-latency.mjs --n 500 --json
-python3 scripts/smoke-zen.py           # headless Zen or --browser firefox (ESR/Dev/Nightly)
+node --check scripts/render-visuals.mjs && node --check scripts/render-charts.mjs
+node scripts/bench-latency.mjs --n 1000 --json > docs/benchmarks/latency.json
 npm run charts
 npm run visuals                         # needs Chromium (CHROMIUM_PATH overrides /usr/bin/chromium)
+python3 scripts/smoke-zen.py            # headless Zen, or --browser firefox (ESR)
+python3 scripts/e2e-zen.py --browser zen-browser
+python3 scripts/e2e-zen.py --browser firefox
 ```
 
 `scripts/smoke-zen.py` creates a throwaway HOME + profile, sideloads the packaged XPI with the two prefs above, launches headless Zen/Firefox, verifies `extensions.json` (`active=true`, not disabled) and scans the browser log for extension JS errors. CI runs it with Firefox ESR.
+
+`scripts/e2e-zen.py` drives the real extension over Marionette in a throwaway profile with a local HTTP server: URL cleaning and POST/OAuth safety, GPC and Referer toggles, cookie blocking, pause/allowlist, main-frame Block, LAN redirect blocking, learning and persistence, clear learned/reset stats/reset settings, settings export/import, site wipe and burn-on-close, WASM failure fail-open, and diagnostics privacy. Use `--only <name>` to run a subset and `--keep` to keep the temp profile.
 
 ## Repository layout
 
 ```text
 crates/zen-shield-core/       Rust privacy engine (#![forbid(unsafe_code)], no regex crate)
 crates/zen-shield-wasm/       alloc/dealloc/shield_call WASM ABI over JSON
-extensions/zen-shield-ext/    MV2 extension: background.js, wasm_bridge.js, popup.*, icon.svg
-scripts/                      packaging, size check, smoke test, latency bench, visuals/charts
+extensions/zen-shield-ext/    MV2 extension: manifest, background.js, wasm_bridge.js, popup.*, icon.svg
+scripts/                      packaging, size check, smoke/E2E tests, latency bench, visuals/charts
 tests/js/                     Node --test suite + VM harness + QA_MATRIX.md
 docs/                         architecture, benchmark data, SVG/PNG assets
+.github/                      CI workflow and issue templates
 ```
 
-## Security & privacy
+## License
 
-- Everything runs locally. The only network helper is `browser.dns.resolve()` for hostnames the browser itself requests. Zero telemetry, zero remote config.
-- Permissions: `webRequest`, `webRequestBlocking`, `dns`, `tabs`, `storage`, `browsingData`, `clipboardWrite` (Copy clean URL), `contextMenus`, `<all_urls>` (required for WebRequest filtering). No content scripts, no `notifications`, no `nativeMessaging`, no `experiment_apis`.
-- Heuristic state stores domains/timestamps locally (bounded, 30-day expiry); no page URLs or browsing history are stored. Config lives in `browser.storage.local`.
-- Report vulnerabilities privately per [SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).
+[Apache-2.0](LICENSE)

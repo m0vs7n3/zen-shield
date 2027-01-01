@@ -7,9 +7,10 @@ assignees: ""
 ---
 
 ## Environment
-- zen-shield version/commit:
+- zen-shield version/commit (1.0.0+):
 - Zen Browser / Firefox version:
 - OS:
+- Install type (temporary about:debugging / local profile / signed XPI):
 
 ## What happened
 <!-- What did you expect vs what happened? -->
@@ -23,4 +24,5 @@ assignees: ""
 - Does pausing zen-shield on this site fix it? yes/no
 
 ## Diagnostics
-<!-- Popup > Settings > Copy diagnostics, or config/export if available. Never paste cookies or tokens. -->
+<!-- Popup > Settings > Backup & diagnostics > Copy diagnostics.
+     Diagnostics contain counts, versions and errors only — no domains, hosts or URLs. -->

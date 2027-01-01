@@ -27,9 +27,19 @@ if (!chromiumPath) {
 }
 const { chromium } = require("playwright-core");
 
+const signals = (overrides = {}) => ({
+  cookie_entropy: false,
+  set_cookie_entropy: false,
+  etag_reid: false,
+  query_id_entropy: false,
+  cname_cloaked: false,
+  ...overrides,
+});
+
 const shieldState = {
   ready: true,
   error: null,
+  revision: 12,
   host: "news.example.com",
   isHttp: true,
   paused: false,
@@ -59,9 +69,43 @@ const shieldState = {
   },
   stats: { blocked: 37, cookieblocked: 12, urlsCleaned: 9, learnedTrackers: 6 },
   domains: [
-    { domain: "ads.tracker.net", state: "block", seenSites: 4 },
-    { domain: "analytics.vendor.io", state: "cookieblock", seenSites: 3 },
+    {
+      domain: "ads.tracker.net",
+      state: "block",
+      effectiveState: "block",
+      seenSites: 4,
+      signals: signals({ cookie_entropy: true, set_cookie_entropy: true, query_id_entropy: true }),
+    },
+    {
+      domain: "analytics.vendor.io",
+      state: "auto",
+      effectiveState: "cookieblock",
+      seenSites: 3,
+      signals: signals({ cookie_entropy: true, etag_reid: true, query_id_entropy: true }),
+    },
+    {
+      domain: "metrics.news.example",
+      state: "allow",
+      effectiveState: "allow",
+      seenSites: 1,
+      signals: signals({ cookie_entropy: true }),
+    },
+    {
+      domain: "tags.example-cdn.net",
+      state: "auto",
+      effectiveState: "allow",
+      seenSites: 0,
+      signals: signals(),
+    },
   ],
+  diagnostics: {
+    engine: "zen-shield-wasm",
+    wasmReady: true,
+    schema: 3,
+    learnedDomains: 6,
+    statsSince: "session",
+    lastError: null,
+  },
 };
 
 const SHOTS = [
@@ -96,7 +140,26 @@ for (const shot of SHOTS) {
         runtime: {
           sendMessage: async (msg) => {
             if (msg && msg.type === "getState") return { ok: true, data: shieldState };
-            return { ok: true, data: { config: shieldState.config } };
+            if (msg && msg.type === "exportSettings") {
+              const backup = {
+                schema: 1,
+                config: shieldState.config,
+                exportedAt: "2026-01-01T00:00:00.000Z",
+              };
+              return { ok: true, data: { backup, json: JSON.stringify(backup) } };
+            }
+            if (msg && msg.type === "resetStats") {
+              return { ok: true, data: { stats: shieldState.stats } };
+            }
+            return {
+              ok: true,
+              data: {
+                config: shieldState.config,
+                revision: shieldState.revision,
+                stats: shieldState.stats,
+                domains: shieldState.domains,
+              },
+            };
           },
           onMessage: event,
           getURL: (p) => p,

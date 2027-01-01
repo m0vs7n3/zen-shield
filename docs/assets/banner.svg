@@ -21,8 +21,8 @@
       <circle cx="84" cy="239" r="4" fill="#34d399"/><text x="96" y="244">Rust → WASM</text>
       <rect x="208" y="222" width="188" height="34" rx="17" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.12"/>
       <circle cx="228" cy="239" r="4" fill="#38bdf8"/><text x="240" y="244">Every toggle is yours</text>
-      <rect x="408" y="222" width="230" height="34" rx="17" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.12"/>
-      <circle cx="428" cy="239" r="4" fill="#a78bfa"/><text x="440" y="244">No telemetry · no native host</text>
+      <rect x="408" y="222" width="270" height="34" rx="17" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.12"/>
+      <circle cx="428" cy="239" r="4" fill="#a78bfa"/><text x="440" y="244">Sites lists · backup · diagnostics</text>
     </g>
     <g transform="translate(884 54)">
       <rect width="252" height="212" rx="20" fill="#101722" stroke="#ffffff" stroke-opacity="0.10"/>
