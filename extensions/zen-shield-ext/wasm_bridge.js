@@ -3,14 +3,33 @@
 const wasmEncoder = new TextEncoder();
 const wasmDecoder = new TextDecoder();
 
+// Monotonic init generation. Every reset / fresh init bumps this; only the
+// exports produced by the current generation become live and callable.
+let wasmGeneration = 0;
+let wasmLiveGeneration = 0;
 let wasmExports = null;
 let wasmReadyPromise = null;
+let wasmPendingGeneration = 0;
+
+function isCurrentWasmExports(exp) {
+  return Boolean(exp) && wasmLiveGeneration === wasmGeneration && exp === wasmExports;
+}
 
 async function initShieldWasm() {
-  if (wasmExports) return wasmExports;
-  if (wasmReadyPromise) return wasmReadyPromise;
+  if (isCurrentWasmExports(wasmExports)) return wasmExports;
+  if (wasmReadyPromise && wasmPendingGeneration === wasmGeneration) {
+    return wasmReadyPromise;
+  }
 
-  wasmReadyPromise = (async () => {
+  wasmGeneration += 1;
+  const generation = wasmGeneration;
+  // While a fresh init is pending no exports are callable; any previous
+  // exports belong to an abandoned generation.
+  wasmExports = null;
+  wasmLiveGeneration = 0;
+  wasmPendingGeneration = generation;
+
+  const pending = (async () => {
     try {
       const url = browser.runtime.getURL("zen_shield.wasm");
       const resp = await fetch(url);
@@ -19,20 +38,46 @@ async function initShieldWasm() {
       }
       const bytes = await resp.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
-      wasmExports = instance.exports;
-      return wasmExports;
+      const exports = instance && instance.exports;
+      if (!exports) {
+        throw new Error("wasm_missing_exports");
+      }
+      if (generation !== wasmGeneration) {
+        // A newer init/reset superseded this instantiation. Never overwrite
+        // newer live exports; hand back the current state if one is ready.
+        if (isCurrentWasmExports(wasmExports)) return wasmExports;
+        return null;
+      }
+      wasmExports = exports;
+      wasmLiveGeneration = generation;
+      wasmPendingGeneration = 0;
+      return exports;
     } catch (err) {
+      if (generation !== wasmGeneration) {
+        // A superseded attempt must not disturb the current generation.
+        if (isCurrentWasmExports(wasmExports)) return wasmExports;
+        return null;
+      }
+      wasmExports = null;
+      wasmLiveGeneration = 0;
+      wasmPendingGeneration = 0;
       wasmReadyPromise = null;
       throw err;
     }
   })();
 
-  return wasmReadyPromise;
+  wasmReadyPromise = pending;
+  return pending;
 }
 
 function resetShieldWasmForTests() {
+  // Invalidate any in-flight instantiation (it becomes stale) and drop the
+  // live exports immediately so calls fail with not_ready until re-init.
+  wasmGeneration += 1;
   wasmExports = null;
+  wasmLiveGeneration = 0;
   wasmReadyPromise = null;
+  wasmPendingGeneration = 0;
 }
 
 initShieldWasm.reset = resetShieldWasmForTests;
@@ -63,8 +108,8 @@ function unpackU64(packed) {
 
 function shieldCallSync(payload) {
   const exp = wasmExports;
-  if (!exp) {
-    return { ok: false, error: "wasm_not_ready" };
+  if (!exp || !isCurrentWasmExports(exp)) {
+    return { ok: false, error: "not_ready" };
   }
   const memory = exp.memory;
   if (!memory || typeof memory.buffer !== "object" || memory.buffer === null) {
@@ -86,10 +131,10 @@ function shieldCallSync(payload) {
   let outPtr = 0;
   let outLen = 0;
 
-  const safeDealloc = (ptr, len) => {
+  const safeDealloc = (target, ptr, len) => {
     if (!ptr || !len) return;
     try {
-      exp.dealloc(ptr, len);
+      target.dealloc(ptr, len);
     } catch (_e) {
       // Never let cleanup mask the original result.
     }
@@ -121,6 +166,7 @@ function shieldCallSync(payload) {
       return { ok: false, error: "wasm_bad_result" };
     }
     if (packed.lo === 0) {
+      // Zero-length output: there is no output buffer to free.
       return { ok: false, error: "empty_response" };
     }
     if (packed.hi === 0) {
@@ -132,6 +178,7 @@ function shieldCallSync(payload) {
       packed.hi >= outBuffer.byteLength ||
       packed.lo > outBuffer.byteLength - packed.hi
     ) {
+      // Reject out-of-bounds pointers without attempting to dealloc them.
       return { ok: false, error: "wasm_bounds" };
     }
     outPtr = packed.hi;
@@ -162,8 +209,10 @@ function shieldCallSync(payload) {
     const detail = err && err.message ? err.message : String(err);
     return { ok: false, error: `wasm_call_failed:${detail}` };
   } finally {
-    safeDealloc(outPtr, outLen);
-    safeDealloc(inPtr, inLen);
+    // Free both buffers on every path (including parse/bounds failures and
+    // outputs discarded because a newer generation superseded this call).
+    safeDealloc(exp, outPtr, outLen);
+    safeDealloc(exp, inPtr, inLen);
   }
 }
 
@@ -172,6 +221,7 @@ if (typeof globalThis !== "undefined") {
     initShieldWasm,
     shieldCallSync,
     resetShieldWasmForTests,
+    getWasmGeneration: () => ({ generation: wasmGeneration, live: wasmLiveGeneration }),
   };
 }
 
